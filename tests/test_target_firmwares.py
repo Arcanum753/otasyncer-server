@@ -37,6 +37,12 @@ def test_page_and_menu(target_env):
     assert client.get("/devices").status_code == 200
 
 
+def test_version_increment_keeps_leading_zero(target_env):
+    assert app.increment_version("0.00") == "0.01"
+    assert app.increment_version("1.0.09") == "1.0.10"
+    assert app.increment_version("15") == "16"
+
+
 def test_create_duplicate_and_length(target_env):
     card = app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
     assert card["version"] == "1.0.0"

@@ -724,13 +724,20 @@ def version_is_newer(candidate, current) -> bool:
 
 
 def increment_version(value) -> str:
-    """Увеличить последний числовой сегмент: '1.0.2' -> '1.0.3', '15' -> '16'."""
-    parsed = parse_version(value)
-    if parsed is None:
+    """
+    Увеличить последний числовой сегмент: '1.0.2' -> '1.0.3', '15' -> '16'.
+    Ведущие нули последнего сегмента сохраняются: '0.00' -> '0.01'.
+    """
+    if parse_version(value) is None:
         return "1"
-    parts = list(parsed)
-    parts[-1] += 1
-    return ".".join(str(p) for p in parts)
+    parts = value.strip().split(".")
+    last = parts[-1]
+    width = len(last) if len(last) > 1 and last.startswith("0") else 0
+    new_last = str(int(last) + 1)
+    if width > 0:
+        new_last = new_last.zfill(width)
+    parts[-1] = new_last
+    return ".".join(parts)
 
 
 def build_target_filename(chip: str, project: str, version: str, ext: str) -> str:
