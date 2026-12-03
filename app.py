@@ -46,12 +46,21 @@ TEST_MODE = os.environ.get('OTASYNCER_TEST') == '1'
 # Максимальное количество записей в логе событий
 MAX_EVENT_LOG_SIZE = 200
 
+# Ограничение имени файла на ESP/LittleFS (см. MAX_FILENAME_LEN в module_prog).
+TARGET_FILENAME_MAX_LEN = 30
+TARGET_PROJECT_MAX_LEN = 16
+# Минимальный возраст и стабильность файла перед автоподхватом.
+TARGET_INGEST_MIN_AGE_S = 1.5
+TARGET_INGEST_MIN_INTERVAL_S = 2
+
 DEFAULT_CONFIG = {
     "host": "0.0.0.0",
     "port": 8080,
     "firmware_dirs": [{"path": "./firmware", "delete_old_versions": False}],
     "manifest_path": "/manifest.json",
     "manifest": {},
+    "target_projects": [],
+    "target_ingest": {"poll_interval_s": 5},
     "device_username": "",
     "device_password": "",
     "device_http_port": 80,
@@ -318,6 +327,7 @@ class DeviceInfo:
     # пока администратор явно не разрешит в /devices.
     allowFsUpdate: bool = False
     allowFwUpdate: bool = False
+    allowTargetProgUpdate: bool = False
 
     @staticmethod
     def from_json(data: dict) -> 'DeviceInfo':
@@ -522,7 +532,8 @@ class DeviceStorage:
         with self._lock:
             return self._devices.get(mac)
 
-    def set_update_policy(self, mac: str, fw: Optional[bool] = None, fs: Optional[bool] = None) -> Optional[DeviceInfo]:
+    def set_update_policy(self, mac: str, fw: Optional[bool] = None, fs: Optional[bool] = None,
+                          target: Optional[bool] = None) -> Optional[DeviceInfo]:
         """
         Обновить разрешения на автообновление устройства.
         Переданные аргументы None не меняются. Возвращает обновлённое устройство
@@ -536,6 +547,8 @@ class DeviceStorage:
                 dev.allowFwUpdate = bool(fw)
             if fs is not None:
                 dev.allowFsUpdate = bool(fs)
+            if target is not None:
+                dev.allowTargetProgUpdate = bool(target)
             self._save()
             return dev
 
@@ -611,11 +624,13 @@ class DeviceStorage:
             for mac, dev in self._devices.items():
                 try:
                     last = datetime.fromisoformat(dev.lastSeen)
-                    # Удаляем только записи с политикой по умолчанию (оба запрещены).
+                    # Удаляем только записи с политикой по умолчанию (все запрещены).
                     # Устройства, которым администратор явно разрешил обновления,
                     # сохраняем: иначе при возврате устройства явное разрешение
                     # потеряется (запись создастся заново с запретом по умолчанию).
-                    if last < cutoff and not dev.allowFwUpdate and not dev.allowFsUpdate:
+                    if (last < cutoff and not dev.allowFwUpdate
+                            and not dev.allowFsUpdate
+                            and not dev.allowTargetProgUpdate):
                         to_remove.append(mac)
                 except:
                     pass
@@ -658,6 +673,178 @@ def normalize_firmware_dirs(dirs):
 
 
 # ============================================================
+# Целевые прошивки: версии, имена и карточки проектов
+# ============================================================
+TARGET_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_TARGET_LOCK = threading.RLock()
+_TARGET_INGEST_SNAPSHOT = {}
+
+
+def _valid_target_token(value: str, max_len: int = 0) -> bool:
+    """Проверить chip/project: только буквы, цифры и подчёркивание."""
+    if not isinstance(value, str) or not value:
+        return False
+    if max_len and len(value) > max_len:
+        return False
+    return re.match(r"^[A-Za-z0-9_]+$", value) is not None
+
+
+def parse_version(value) -> Optional[tuple]:
+    """Разобрать числовую точечную версию, например '1.0.2' -> (1, 0, 2)."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not TARGET_VERSION_RE.match(value):
+        return None
+    try:
+        return tuple(int(part) for part in value.split("."))
+    except ValueError:
+        return None
+
+
+def version_key(value) -> Optional[tuple]:
+    """Ключ сортировки версий (выровненный по 8 сегментам)."""
+    parsed = parse_version(value)
+    if parsed is None:
+        return None
+    if len(parsed) >= 8:
+        return parsed[:8]
+    return parsed + (0,) * (8 - len(parsed))
+
+
+def version_is_newer(candidate, current) -> bool:
+    """True, если candidate строго новее current. Невалидный current — новее."""
+    cand = version_key(candidate)
+    if cand is None:
+        return False
+    cur = version_key(current)
+    if cur is None:
+        return True
+    return cand > cur
+
+
+def increment_version(value) -> str:
+    """Увеличить последний числовой сегмент: '1.0.2' -> '1.0.3', '15' -> '16'."""
+    parsed = parse_version(value)
+    if parsed is None:
+        return "1"
+    parts = list(parsed)
+    parts[-1] += 1
+    return ".".join(str(p) for p in parts)
+
+
+def build_target_filename(chip: str, project: str, version: str, ext: str) -> str:
+    """Имя hosted-файла: {chip}-{project}-{version}.{ext}."""
+    ext = ext.lstrip(".").lower()
+    return f"{chip}-{project}-{version}.{ext}"
+
+
+def validate_target_name(chip: str, project: str, version: str, ext: str):
+    """
+    Проверить chip/project/version/extension и длину итогового имени.
+    Возвращает (ok, error, max_project_len).
+    """
+    if not _valid_target_token(chip):
+        return False, "chip: допустимы только буквы, цифры и _", 0
+    if not _valid_target_token(project, TARGET_PROJECT_MAX_LEN):
+        return False, f"project: 1..{TARGET_PROJECT_MAX_LEN} символов [A-Za-z0-9_]", 0
+    if parse_version(version) is None:
+        return False, "version: ожидается числовая версия, например 1 или 1.0.2", 0
+    ext = ext.lstrip(".").lower()
+    if ext not in ("hex", "bin"):
+        return False, "extension: только .hex или .bin", 0
+
+    max_len = 0
+    for candidate_ext in ("hex", "bin"):
+        filename = build_target_filename(chip, project, version, candidate_ext)
+        if len(filename) > TARGET_FILENAME_MAX_LEN:
+            return (False, f"имя '{filename}' длиннее {TARGET_FILENAME_MAX_LEN} символов", 0)
+        max_len = TARGET_FILENAME_MAX_LEN
+
+    # Сколько символов остаётся проекту при текущих chip/version.
+    fixed = len(build_target_filename(chip, "", version, "bin"))
+    available = max(0, TARGET_FILENAME_MAX_LEN - fixed)
+    return True, "", min(TARGET_PROJECT_MAX_LEN, available)
+
+
+def _normalize_target_project(item) -> Optional[dict]:
+    """Привести карточку из config.json к ожидаемому виду."""
+    if not isinstance(item, dict):
+        return None
+    chip = str(item.get("chip", "")).strip()
+    project = str(item.get("project", "")).strip()
+    if not chip or not project:
+        return None
+    version = str(item.get("version", "1")).strip() or "1"
+    if parse_version(version) is None:
+        version = "1"
+    auto = item.get("auto_ingest")
+    if not isinstance(auto, dict):
+        auto = {}
+    return {
+        "chip": chip,
+        "project": project,
+        "version": version,
+        "auto_ingest": {
+            "enabled": bool(auto.get("enabled", False)),
+            "path": str(auto.get("path", "") or ""),
+        },
+    }
+
+
+def normalize_target_projects(value) -> list:
+    """Нормализовать список карточек, отбросив некорректные записи."""
+    if not isinstance(value, list):
+        return []
+    result = []
+    seen = set()
+    for item in value:
+        card = _normalize_target_project(item)
+        if card is None:
+            continue
+        key = (card["chip"], card["project"])
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(card)
+    return result
+
+
+def normalize_target_ingest(value) -> dict:
+    """Нормализовать глобальные настройки автоподхвата."""
+    if not isinstance(value, dict):
+        value = {}
+    try:
+        interval = int(value.get("poll_interval_s", 5))
+    except (TypeError, ValueError):
+        interval = 5
+    if interval < TARGET_INGEST_MIN_INTERVAL_S:
+        interval = TARGET_INGEST_MIN_INTERVAL_S
+    return {"poll_interval_s": interval}
+
+
+def get_target_projects() -> list:
+    """Потокобезопасно получить копию карточек."""
+    with _TARGET_LOCK:
+        return copy.deepcopy(normalize_target_projects(config.get("target_projects", [])))
+
+
+def find_target_project(chip: str, project: str) -> Optional[dict]:
+    """Найти карточку по паре (chip, project)."""
+    for card in get_target_projects():
+        if card["chip"] == chip and card["project"] == project:
+            return card
+    return None
+
+
+def save_target_projects(projects: list) -> bool:
+    """Сохранить карточки в config.json и обновить in-memory config."""
+    with _TARGET_LOCK:
+        config["target_projects"] = normalize_target_projects(projects)
+        return save_config(config)
+
+
+# ============================================================
 # Загрузка/сохранение конфигурации
 # ============================================================
 def load_config():
@@ -681,6 +868,8 @@ def load_config():
             if not isinstance(merged["firmware_dirs"], list):
                 merged["firmware_dirs"] = [merged["firmware_dirs"]]
             merged["firmware_dirs"] = normalize_firmware_dirs(merged["firmware_dirs"])
+            merged["target_projects"] = normalize_target_projects(merged.get("target_projects", []))
+            merged["target_ingest"] = normalize_target_ingest(merged.get("target_ingest", {}))
             return merged
         except Exception as e:
             print(f"Error loading config: {e}")
@@ -700,6 +889,8 @@ def save_config(cfg):
         "firmware_dirs": normalized_dirs,
         "manifest_path": cfg.get("manifest_path", DEFAULT_CONFIG["manifest_path"]),
         "manifest": cfg.get("manifest", DEFAULT_CONFIG["manifest"]),
+        "target_projects": normalize_target_projects(cfg.get("target_projects", [])),
+        "target_ingest": normalize_target_ingest(cfg.get("target_ingest", {})),
         "device_username": cfg.get("device_username", DEFAULT_CONFIG["device_username"]),
         "device_password": cfg.get("device_password", DEFAULT_CONFIG["device_password"]),
         "device_http_port": cfg.get("device_http_port", DEFAULT_CONFIG["device_http_port"]),
@@ -2194,6 +2385,393 @@ def calculate_md5(filepath):
         return None
 
 
+def _firmware_dir_paths() -> list:
+    """Список каталогов firmware_dirs (пути)."""
+    result = []
+    for entry in config.get("firmware_dirs", []):
+        path = entry.get("path") if isinstance(entry, dict) else entry
+        if path:
+            result.append(path)
+    return result
+
+
+def target_firmware_host_dir() -> str:
+    """Каталог, в который сервер складывает hosted target-прошивки."""
+    dirs = _firmware_dir_paths()
+    return dirs[0] if dirs else "./firmware"
+
+
+def _target_file_record(card: dict, dir_path: str, fname: str) -> Optional[dict]:
+    """Собрать запись о target-файле, если имя соответствует карточке."""
+    prefix = f"{card['chip']}-{card['project']}-"
+    if not fname.startswith(prefix):
+        return None
+    lower = fname.lower()
+    if lower.endswith(".hex"):
+        version = fname[len(prefix):-4]
+        ext = "hex"
+    elif lower.endswith(".bin"):
+        version = fname[len(prefix):-4]
+        ext = "bin"
+    else:
+        return None
+    if parse_version(version) is None:
+        return None
+    fpath = os.path.join(dir_path, fname)
+    if not os.path.isfile(fpath):
+        return None
+    try:
+        size = os.path.getsize(fpath)
+        mtime = os.path.getmtime(fpath)
+    except OSError:
+        return None
+    return {
+        "chip": card["chip"],
+        "project": card["project"],
+        "version": version,
+        "filename": fname,
+        "path": os.path.abspath(fpath),
+        "size": size,
+        "md5": calculate_md5(fpath) or "",
+        "mtime": mtime,
+        "ext": ext,
+    }
+
+
+def scan_target_firmwares() -> list:
+    """Проиндексировать target-прошивки по всем firmware_dirs и карточкам."""
+    result = []
+    seen = set()
+    dirs = _firmware_dir_paths()
+    for card in get_target_projects():
+        for dir_path in dirs:
+            if not os.path.isdir(dir_path):
+                continue
+            try:
+                names = os.listdir(dir_path)
+            except OSError:
+                continue
+            for fname in names:
+                rec = _target_file_record(card, dir_path, fname)
+                if rec is None:
+                    continue
+                key = (rec["chip"], rec["project"], rec["filename"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                result.append(rec)
+    result.sort(key=lambda r: (
+        r["chip"], r["project"], version_key(r["version"]) or (0,) * 8, r["filename"]),
+        reverse=False)
+    return result
+
+
+def target_files_for_project(chip: str, project: str) -> list:
+    """Все версии одной карточки, новые первыми."""
+    files = [r for r in scan_target_firmwares()
+             if r["chip"] == chip and r["project"] == project]
+    files.sort(key=lambda r: (version_key(r["version"]) or (0,) * 8, r["mtime"]), reverse=True)
+    return files
+
+
+def latest_target_firmware(chip: str, project: str) -> Optional[dict]:
+    """Самая свежая hosted-версия пары (chip, project)."""
+    files = target_files_for_project(chip, project)
+    return files[0] if files else None
+
+
+def _max_hosted_version(chip: str, project: str, default: str = "0") -> str:
+    """Максимальная версия среди файлов карточки (для восстановления счётчика)."""
+    files = target_files_for_project(chip, project)
+    best = default
+    for rec in files:
+        if version_is_newer(rec["version"], best):
+            best = rec["version"]
+    return best
+
+
+def _emit_target_event(event_type: str, message: str, card: Optional[dict] = None,
+                       filename: str = ""):
+    """Отправить событие в лог/SSE (если инфраструктура уже создана)."""
+    try:
+        event = {
+            "type": event_type,
+            "message": message,
+            "device_mac": "",
+            "device_name": "",
+            "chip": (card or {}).get("chip", ""),
+            "project": (card or {}).get("project", ""),
+            "filename": filename,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        event_log.add(event)
+        sse_manager.broadcast(event)
+    except Exception:
+        pass
+
+
+def create_target_project(chip: str, project: str, initial_version: str = "1") -> dict:
+    """Создать карточку проекта; дубль — ValueError."""
+    chip = (chip or "").strip()
+    project = (project or "").strip()
+    version = (initial_version or "1").strip() or "1"
+    ok, err, _ = validate_target_name(chip, project, version, "hex")
+    if not ok:
+        raise ValueError(err)
+    with _TARGET_LOCK:
+        projects = normalize_target_projects(config.get("target_projects", []))
+        if any(p["chip"] == chip and p["project"] == project for p in projects):
+            raise ValueError("project already exists")
+        card = {
+            "chip": chip,
+            "project": project,
+            "version": version,
+            "auto_ingest": {"enabled": False, "path": ""},
+        }
+        projects.append(card)
+        config["target_projects"] = projects
+        if not save_config(config):
+            raise ValueError("failed to save config")
+    _emit_target_event("target_project_created", f"Target project {chip}/{project}", card)
+    return card
+
+
+def add_target_file(chip: str, project: str, source_path: str,
+                    version_override: Optional[str] = None,
+                    auto: bool = False) -> dict:
+    """
+    Принять файл в хостинг: проверить, выбрать версию, скопировать, обновить карточку.
+    Бросает ValueError с понятным текстом при ошибке.
+    """
+    source_path = os.path.abspath(source_path)
+    if not os.path.isfile(source_path):
+        raise ValueError("source file not found")
+    ext = os.path.splitext(source_path)[1].lstrip(".").lower()
+    if ext not in ("hex", "bin"):
+        raise ValueError("only .hex or .bin files are allowed")
+
+    with _TARGET_LOCK:
+        projects = normalize_target_projects(config.get("target_projects", []))
+        card = next((p for p in projects if p["chip"] == chip and p["project"] == project), None)
+        if card is None:
+            raise ValueError("project not found")
+
+        current = card["version"]
+        hosted_max = _max_hosted_version(chip, project, current)
+        if version_is_newer(hosted_max, current):
+            current = hosted_max
+
+        if version_override is not None and str(version_override).strip():
+            version = str(version_override).strip()
+            if parse_version(version) is None:
+                raise ValueError("invalid version override")
+            if not version_is_newer(version, current):
+                raise ValueError(f"version override must be newer than {current}")
+        else:
+            version = increment_version(current)
+
+        # При коллизии имён увеличиваем версию, пока имя не освободится.
+        for _ in range(1000):
+            ok, err, _ = validate_target_name(chip, project, version, ext)
+            if not ok:
+                raise ValueError(err)
+            filename = build_target_filename(chip, project, version, ext)
+            host_dir = target_firmware_host_dir()
+            os.makedirs(host_dir, exist_ok=True)
+            dest = os.path.join(host_dir, filename)
+            if not os.path.exists(dest):
+                break
+            if version_override is not None and str(version_override).strip():
+                raise ValueError(f"file already exists: {filename}")
+            version = increment_version(version)
+        else:
+            raise ValueError("cannot allocate target filename version")
+
+        # Копируем через временный файл и проверяем MD5 на приёмнике.
+        import tempfile
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".target_", dir=host_dir)
+        os.close(tmp_fd)
+        try:
+            shutil.copyfile(source_path, tmp_path)
+            md5 = calculate_md5(tmp_path)
+            if not md5:
+                raise ValueError("failed to calculate md5")
+            os.replace(tmp_path, dest)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+
+        card["version"] = version
+        config["target_projects"] = projects
+        if not save_config(config):
+            raise ValueError("failed to save config")
+
+    _emit_target_event(
+        "target_file_added",
+        f"Target firmware {filename} ({'auto' if auto else 'manual'})",
+        card, filename)
+    return {
+        "chip": chip,
+        "project": project,
+        "version": version,
+        "filename": filename,
+        "path": os.path.abspath(dest),
+        "size": os.path.getsize(dest),
+        "md5": md5,
+    }
+
+
+def delete_target_file(chip: str, project: str, filename: str) -> bool:
+    """Удалить target-файл; версия карточки не уменьшается."""
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        raise ValueError("bad filename")
+    with _TARGET_LOCK:
+        projects = normalize_target_projects(config.get("target_projects", []))
+        card = next((p for p in projects if p["chip"] == chip and p["project"] == project), None)
+        if card is None:
+            raise ValueError("project not found")
+        prefix = f"{chip}-{project}-"
+        if not filename.startswith(prefix):
+            raise ValueError("file does not belong to project")
+        removed = False
+        for dir_path in _firmware_dir_paths():
+            path = os.path.join(dir_path, filename)
+            if os.path.isfile(path):
+                os.remove(path)
+                removed = True
+        if not removed:
+            raise ValueError("file not found")
+    _emit_target_event("target_file_deleted", f"Target firmware {filename} deleted", card, filename)
+    return True
+
+
+def set_target_ingest(chip: str, project: str, enabled: bool, path: str) -> dict:
+    """Сохранить настройки автоподхвата карточки."""
+    with _TARGET_LOCK:
+        projects = normalize_target_projects(config.get("target_projects", []))
+        card = next((p for p in projects if p["chip"] == chip and p["project"] == project), None)
+        if card is None:
+            raise ValueError("project not found")
+        normalized_path = os.path.abspath(path.strip()) if path and path.strip() else ""
+        if enabled and not normalized_path:
+            raise ValueError("path is required when auto ingest is enabled")
+        card["auto_ingest"] = {"enabled": bool(enabled), "path": normalized_path}
+        config["target_projects"] = projects
+        if not save_config(config):
+            raise ValueError("failed to save config")
+    _TARGET_INGEST_SNAPSHOT.pop((chip, project), None)
+    _emit_target_event("target_ingest_changed",
+                       f"Auto ingest {'enabled' if enabled else 'disabled'} {chip}/{project}", card)
+    return card
+
+
+_TARGET_INGEST_STATUS = {}
+
+
+def _target_ingest_candidate(path: str) -> Optional[str]:
+    """Самый свежий .hex/.bin в папке (по mtime, затем имени)."""
+    if not os.path.isdir(path):
+        return None
+    candidates = []
+    try:
+        for name in os.listdir(path):
+            full = os.path.join(path, name)
+            if not os.path.isfile(full):
+                continue
+            if os.path.splitext(name)[1].lower() not in (".hex", ".bin"):
+                continue
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            candidates.append((st.st_mtime, name, full, st.st_size))
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return candidates[0][2]
+
+
+def target_ingest_once():
+    """Один проход автоподхвата (выделен для тестов)."""
+    for card in get_target_projects():
+        key = (card["chip"], card["project"])
+        auto = card.get("auto_ingest", {})
+        path = (auto.get("path") or "").strip()
+        status = {
+            "last_check": datetime.now(timezone.utc).isoformat(),
+            "last_file": "",
+            "error": "",
+            "stable": False,
+        }
+        if not auto.get("enabled") or not path:
+            _TARGET_INGEST_SNAPSHOT.pop(key, None)
+            _TARGET_INGEST_STATUS[key] = status
+            continue
+
+        candidate = _target_ingest_candidate(path)
+        if not candidate:
+            _TARGET_INGEST_SNAPSHOT.pop(key, None)
+            status["error"] = "no .hex/.bin files"
+            _TARGET_INGEST_STATUS[key] = status
+            continue
+
+        try:
+            st = os.stat(candidate)
+        except OSError as e:
+            _TARGET_INGEST_SNAPSHOT.pop(key, None)
+            status["error"] = str(e)
+            _TARGET_INGEST_STATUS[key] = status
+            continue
+
+        age = time.time() - st.st_mtime
+        fingerprint = (st.st_size, st.st_mtime)
+        previous = _TARGET_INGEST_SNAPSHOT.get(key)
+        _TARGET_INGEST_SNAPSHOT[key] = fingerprint
+        status["last_file"] = os.path.basename(candidate)
+        if age < TARGET_INGEST_MIN_AGE_S or previous is None or previous != fingerprint:
+            status["error"] = "waiting for stable file"
+            _TARGET_INGEST_STATUS[key] = status
+            continue
+        status["stable"] = True
+
+        md5 = calculate_md5(candidate)
+        latest = latest_target_firmware(card["chip"], card["project"])
+        if latest and latest.get("md5") and md5 and latest["md5"] == md5:
+            status["last_file"] = latest["filename"]
+            _TARGET_INGEST_STATUS[key] = status
+            continue
+
+        try:
+            rec = add_target_file(card["chip"], card["project"], candidate, auto=True)
+            status["last_file"] = rec["filename"]
+            status["error"] = ""
+        except Exception as e:
+            status["error"] = str(e)
+        _TARGET_INGEST_STATUS[key] = status
+
+
+def _target_ingest_worker():
+    """Фоновый автоподхват: стабильность (size, mtime), затем MD5 и ingest."""
+    while True:
+        interval = normalize_target_ingest(config.get("target_ingest", {}))["poll_interval_s"]
+        time.sleep(interval)
+        try:
+            target_ingest_once()
+        except Exception as e:
+            print(f"Target ingest error: {e}")
+
+
+if not TEST_MODE:
+    target_ingest_thread = threading.Thread(
+        target=_target_ingest_worker, daemon=True, name="target-ingest")
+    target_ingest_thread.start()
+
+
 def get_file_type(filename):
     """Determine file type from filename: 'firmware' or 'filesystem'.
     
@@ -2205,6 +2783,9 @@ def get_file_type(filename):
         Test32Ota-0.021.20260521_2135.0711.bin            -> unknown
         Test32Ota_fs-0.021.20260521_2135.0711.bin         -> unknown
     """
+    for card in get_target_projects():
+        if filename.startswith(f"{card['chip']}-{card['project']}-"):
+            return "target"
     if "-FILESYS-" in filename:
         return "filesystem"
     elif "-FIRMWARE-" in filename:
@@ -2505,7 +3086,7 @@ def manifest():
     filesys = []
 
     for e in entries:
-        if e["type"] == "unknown":
+        if e["type"] in ("unknown", "target"):
             continue
         if not e["name"].startswith(target):
             continue
@@ -2582,6 +3163,162 @@ def download_firmware(filename):
         as_attachment=True,
         download_name=safe_name
     )
+
+
+# ============================================================
+# Flask Routes — Целевые прошивки (target firmwares)
+# ============================================================
+@app.route('/target-firmwares', methods=['GET'])
+def target_firmwares_page():
+    """Страница карточек проектов целевых МК."""
+    return render_template('target_firmwares.html')
+
+
+@app.route('/api/target-firmwares', methods=['GET'])
+def api_target_firmwares():
+    """JSON: карточки, файлы и статус автоподхвата."""
+    cards = []
+    for card in get_target_projects():
+        files = target_files_for_project(card["chip"], card["project"])
+        key = (card["chip"], card["project"])
+        cards.append({
+            **card,
+            "files": files,
+            "latest": files[0] if files else None,
+            "ingest_status": _TARGET_INGEST_STATUS.get(key, {}),
+        })
+    return jsonify({
+        "success": True,
+        "cards": cards,
+        "target_ingest": normalize_target_ingest(config.get("target_ingest", {})),
+    })
+
+
+@app.route('/api/target-firmwares/create', methods=['POST'])
+def api_target_firmwares_create():
+    """Создать карточку проекта."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        card = create_target_project(
+            data.get("chip", ""),
+            data.get("project", ""),
+            data.get("version", "1"),
+        )
+        return jsonify({"success": True, "card": card})
+    except ValueError as e:
+        status = 409 if "already exists" in str(e) else 400
+        return jsonify({"success": False, "error": str(e)}), status
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/target-firmwares/upload', methods=['POST'])
+def api_target_firmwares_upload():
+    """Загрузить файл в карточку (multipart)."""
+    tmp_path = None
+    try:
+        chip = (request.form.get("chip") or "").strip()
+        project = (request.form.get("project") or "").strip()
+        version = (request.form.get("version") or "").strip() or None
+        if "file" not in request.files:
+            return jsonify({"success": False, "error": "file is required"}), 400
+        upload = request.files["file"]
+        if not upload or not upload.filename:
+            return jsonify({"success": False, "error": "empty file"}), 400
+        ext = os.path.splitext(upload.filename)[1].lstrip(".").lower()
+        if ext not in ("hex", "bin"):
+            return jsonify({"success": False, "error": "only .hex or .bin allowed"}), 400
+        if find_target_project(chip, project) is None:
+            return jsonify({"success": False, "error": "project not found"}), 404
+
+        import tempfile
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix="upload_target_", suffix=f".{ext}")
+        os.close(tmp_fd)
+        upload.save(tmp_path)
+        if os.path.getsize(tmp_path) == 0:
+            return jsonify({"success": False, "error": "empty file"}), 400
+        rec = add_target_file(chip, project, tmp_path, version_override=version)
+        return jsonify({"success": True, "file": rec,
+                        "files": target_files_for_project(chip, project)})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+@app.route('/api/target-firmwares/delete', methods=['POST'])
+def api_target_firmwares_delete():
+    """Удалить версию из карточки."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        delete_target_file(
+            (data.get("chip") or "").strip(),
+            (data.get("project") or "").strip(),
+            (data.get("filename") or "").strip(),
+        )
+        return jsonify({"success": True})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/target-firmwares/ingest', methods=['POST'])
+def api_target_firmwares_ingest():
+    """Сохранить настройки автоподхвата карточки."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        card = set_target_ingest(
+            (data.get("chip") or "").strip(),
+            (data.get("project") or "").strip(),
+            bool(data.get("enabled")),
+            data.get("path", ""),
+        )
+        return jsonify({"success": True, "card": card})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/prog-manifest.json', methods=['GET'])
+def prog_manifest():
+    """Манифест новой target-прошивки для module_progclient."""
+    chip = (request.args.get("chip") or "").strip()
+    project = (request.args.get("project") or "").strip()
+    version = (request.args.get("ver") or "").strip()
+    if not chip or not project:
+        return jsonify({"has_file": False})
+
+    mac_q = (request.args.get("mac") or "").strip().upper()
+    dev = device_storage.get_device_by_mac(mac_q) if mac_q else None
+    if dev is None:
+        dev = device_storage.find_device_for_update(request.remote_addr or "")
+    if dev is None or not bool(dev.allowTargetProgUpdate):
+        return jsonify({"has_file": False})
+
+    latest = latest_target_firmware(chip, project)
+    if latest is None:
+        return jsonify({"has_file": False})
+    if version and not version_is_newer(latest["version"], version):
+        return jsonify({"has_file": False})
+
+    return jsonify({
+        "has_file": True,
+        "chip": latest["chip"],
+        "project": latest["project"],
+        "version": latest["version"],
+        "filename": latest["filename"],
+        "url": "/firmware/" + latest["filename"],
+        "md5": latest["md5"],
+        "size": latest["size"],
+    })
 
 
 # ============================================================
@@ -2741,7 +3478,7 @@ def api_device(mac):
 def api_device_update_policy(mac):
     """
     API: установить разрешения на автообновление устройства.
-    Тело: {"allowFwUpdate": true/false, "allowFsUpdate": true/false} — поля частичные.
+    Тело: {"allowFwUpdate": bool, "allowFsUpdate": bool, "allowTargetProgUpdate": bool} — поля частичные.
     """
     try:
         data = request.get_json(force=True) if request.is_json else None
@@ -2751,12 +3488,15 @@ def api_device_update_policy(mac):
         dev = device_storage.set_update_policy(
             mac,
             fw=data.get("allowFwUpdate"),
-            fs=data.get("allowFsUpdate")
+            fs=data.get("allowFsUpdate"),
+            target=data.get("allowTargetProgUpdate"),
         )
         if dev is None:
             return jsonify({"success": False, "error": "Device not found"}), 404
 
-        print(f"Update policy for {mac}: allowFwUpdate={dev.allowFwUpdate}, allowFsUpdate={dev.allowFsUpdate}")
+        print(f"Update policy for {mac}: allowFwUpdate={dev.allowFwUpdate}, "
+              f"allowFsUpdate={dev.allowFsUpdate}, "
+              f"allowTargetProgUpdate={dev.allowTargetProgUpdate}")
         return jsonify({"success": True, "device": dev.to_dict()})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500

@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>OTA Server — Target Firmwares</title>
+    <meta http-equiv="Content-type" content="text/html; charset=utf-8">
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <style>
+        .tf-wrap { width: 96%; margin: 0 auto; }
+        .tf-create { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 12px 0; }
+        .tf-create input { width: 160px; }
+        .tf-card { border: 1px solid #ddd; border-radius: 8px; margin: 14px 0; padding: 12px; background: #fafafa; }
+        .tf-card-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+        .tf-card-head h3 { margin: 0; font-size: 17px; }
+        .tf-badge { background: #eef; border-radius: 4px; padding: 2px 6px; font-size: 12px; }
+        .tf-drop { border: 2px dashed #9aa7e8; border-radius: 8px; padding: 14px; margin: 10px 0; text-align: center; color: #555; background: #fff; }
+        .tf-drop.dragover { background: #eef1ff; border-color: #5566cc; }
+        .tf-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
+        .tf-row input[type=text] { width: 360px; max-width: 100%; }
+        .tf-status { font-size: 13px; color: #666; min-height: 18px; }
+        .tf-table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+        .tf-table th, .tf-table td { border-bottom: 1px solid #ddd; padding: 5px; font-size: 13px; text-align: left; }
+        .tf-table td.num { text-align: right; }
+        .tf-mono { font-family: monospace; font-size: 12px; }
+        .tf-empty { color: #888; text-align: center; padding: 10px; }
+        .tf-error { color: #b00020; }
+        .tf-ok { color: #147a28; }
+    </style>
+</head>
+<body>
+    <h3 class="top">OTA Server.<sup>&copy;</sup></h3>
+    <div class="menu">
+        <div>
+            <a href="/">Main</a>
+            <a href="/devices">Devices</a>
+            <a href="/target-firmwares" class="active">Target Firmwares</a>
+            <a href="/backups">Backups</a>
+            <a href="/udp-settings">UDP Settings</a>
+        </div>
+    </div>
+
+    <h2 class="title" style="background: #7D8EE2">Target Firmwares</h2>
+    <p style="text-align:center; font-size:13px; color:#666; margin-bottom:10px;">
+        Карточки проектов для прошивок целевых МК. Файл переименовывается в
+        <span class="tf-mono">{chip}-{project}-{version}.{hex|bin}</span>, имя не длиннее 30 символов.
+    </p>
+
+    <div class="tf-wrap">
+        <div class="tf-create">
+            <input type="text" id="new-chip" placeholder="chip (ATmega328P)" maxlength="24">
+            <input type="text" id="new-project" placeholder="project (MyAVRProj)" maxlength="16">
+            <input type="text" id="new-version" placeholder="version (1)" value="1" maxlength="16">
+            <button class="button" onclick="createCard()">Create project</button>
+        </div>
+        <div id="create-status" class="tf-status" style="text-align:center;"></div>
+        <div id="cards"></div>
+    </div>
+
+    <script>
+    let cardsData = [];
+
+    function escapeHtml(text) {
+        return String(text == null ? '' : text)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function fmtBytes(n) {
+        n = Number(n || 0);
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    function cardKey(chip, project) {
+        return chip + '\u0000' + project;
+    }
+
+    function setStatus(el, text, error) {
+        if (!el) return;
+        el.textContent = text || '';
+        el.classList.toggle('tf-error', !!error);
+    }
+
+    function loadCards() {
+        fetch('/api/target-firmwares', {cache: 'no-store'})
+            .then(r => r.json())
+            .then(data => {
+                if (!data.success) throw new Error(data.error || 'load failed');
+                cardsData = data.cards || [];
+                renderCards();
+            })
+            .catch(err => {
+                document.getElementById('cards').innerHTML =
+                    '<div class="tf-error" style="text-align:center;">' + escapeHtml(err.message) + '</div>';
+            });
+    }
+
+    function renderCards() {
+        const root = document.getElementById('cards');
+        if (!cardsData.length) {
+            root.innerHTML = '<div class="tf-empty">Проектов пока нет. Создайте карточку выше.</div>';
+            return;
+        }
+        let html = '';
+        cardsData.forEach((card, idx) => {
+            const chip = escapeHtml(card.chip);
+            const project = escapeHtml(card.project);
+            const auto = card.auto_ingest || {};
+            const status = card.ingest_status || {};
+            const latest = card.latest ? 'latest: ' + escapeHtml(card.latest.version) : 'no files';
+            html += '<div class="tf-card" data-chip="' + chip + '" data-project="' + project + '">';
+            html += '<div class="tf-card-head"><h3>' + chip + ' / ' + project + '</h3>';
+            html += '<span class="tf-badge">version: ' + escapeHtml(card.version) + '</span>';
+            html += '<span class="tf-badge">' + latest + '</span>';
+            html += '<span class="tf-badge">auto: ' + (auto.enabled ? 'on' : 'off') + '</span></div>';
+
+            html += '<div class="tf-drop" data-drop="' + idx + '">';
+            html += 'Перетащите .hex/.bin сюда или выберите файл: ';
+            html += '<input type="file" accept=".hex,.bin" data-file="' + idx + '"> ';
+            html += '<input type="text" class="tf-version-input" data-version="' + idx + '" placeholder="version (авто)" style="width:120px;">';
+            html += '</div>';
+            html += '<div class="tf-status" id="status-' + idx + '"></div>';
+
+            html += '<div class="tf-row"><input type="text" data-ingest-path="' + idx + '" value="' +
+                    escapeHtml(auto.path || '') + '" placeholder="Папка автоподхвата">';
+            html += '<label><input type="checkbox" data-ingest-enabled="' + idx + '"' +
+                    (auto.enabled ? ' checked' : '') + '> enabled</label>';
+            html += '<button class="button" data-ingest-save="' + idx + '">Save auto-ingest</button></div>';
+            html += '<div class="tf-status">' + escapeHtml(status.last_check ? ('last check: ' + status.last_check) : '') +
+                    (status.error ? ' — ' + escapeHtml(status.error) : '') + '</div>';
+
+            html += '<table class="tf-table"><thead><tr><th>Filename</th><th>Version</th><th class="num">Size</th><th>MD5</th><th>Actions</th></tr></thead><tbody>';
+            if (!card.files || !card.files.length) {
+                html += '<tr><td colspan="5" class="tf-empty">Нет загруженных версий</td></tr>';
+            } else {
+                card.files.forEach((f, fi) => {
+                    html += '<tr><td class="tf-mono"><a href="/firmware/' + encodeURIComponent(f.filename) + '">' +
+                            escapeHtml(f.filename) + '</a></td>';
+                    html += '<td>' + escapeHtml(f.version) + '</td><td class="num">' + fmtBytes(f.size) + '</td>';
+                    html += '<td class="tf-mono">' + escapeHtml((f.md5 || '').slice(0, 12)) + '…</td>';
+                    html += '<td><button class="button-delete" data-delete="' + idx + '" data-file-index="' + fi +
+                            '">Delete</button></td></tr>';
+                });
+            }
+            html += '</tbody></table></div>';
+        });
+        root.innerHTML = html;
+    }
+
+    function cardByIndex(idx) {
+        return cardsData[Number(idx)] || null;
+    }
+
+    function createCard() {
+        const chip = document.getElementById('new-chip').value.trim();
+        const project = document.getElementById('new-project').value.trim();
+        const version = document.getElementById('new-version').value.trim() || '1';
+        const st = document.getElementById('create-status');
+        setStatus(st, 'Creating...', false);
+        fetch('/api/target-firmwares/create', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({chip, project, version})
+        }).then(async r => {
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
+            document.getElementById('new-chip').value = '';
+            document.getElementById('new-project').value = '';
+            setStatus(st, 'Created: ' + chip + ' / ' + project, false);
+            loadCards();
+        }).catch(err => setStatus(st, 'Error: ' + err.message, true));
+    }
+
+    function uploadCard(idx, file) {
+        const card = cardByIndex(idx);
+        if (!card) return;
+        const versionInput = document.querySelector('[data-version="' + idx + '"]');
+        const version = versionInput ? versionInput.value.trim() : '';
+        const st = document.getElementById('status-' + idx);
+        const fd = new FormData();
+        fd.append('chip', card.chip);
+        fd.append('project', card.project);
+        if (version) fd.append('version', version);
+        fd.append('file', file);
+        setStatus(st, 'Uploading ' + file.name + '...', false);
+        fetch('/api/target-firmwares/upload', {method: 'POST', body: fd})
+            .then(async r => {
+                const data = await r.json().catch(() => ({}));
+                if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
+                setStatus(st, 'Uploaded: ' + data.file.filename, false);
+                if (versionInput) versionInput.value = '';
+                loadCards();
+            })
+            .catch(err => setStatus(st, 'Error: ' + err.message, true));
+    }
+
+    function saveIngest(idx) {
+        const card = cardByIndex(idx);
+        if (!card) return;
+        const pathEl = document.querySelector('[data-ingest-path="' + idx + '"]');
+        const enabledEl = document.querySelector('[data-ingest-enabled="' + idx + '"]');
+        const st = document.getElementById('status-' + idx);
+        setStatus(st, 'Saving auto-ingest...', false);
+        fetch('/api/target-firmwares/ingest', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+                chip: card.chip,
+                project: card.project,
+                enabled: !!(enabledEl && enabledEl.checked),
+                path: pathEl ? pathEl.value : ''
+            })
+        }).then(async r => {
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
+            setStatus(st, 'Auto-ingest saved', false);
+            loadCards();
+        }).catch(err => setStatus(st, 'Error: ' + err.message, true));
+    }
+
+    function deleteFile(idx, fileIndex) {
+        const card = cardByIndex(idx);
+        if (!card || !card.files || !card.files[fileIndex]) return;
+        const f = card.files[fileIndex];
+        if (!confirm('Удалить ' + f.filename + '?')) return;
+        const st = document.getElementById('status-' + idx);
+        fetch('/api/target-firmwares/delete', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({chip: card.chip, project: card.project, filename: f.filename})
+        }).then(async r => {
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
+            setStatus(st, 'Deleted: ' + f.filename, false);
+            loadCards();
+        }).catch(err => setStatus(st, 'Error: ' + err.message, true));
+    }
+
+    document.addEventListener('change', function(e) {
+        const fileIdx = e.target.getAttribute('data-file');
+        if (fileIdx !== null && e.target.files && e.target.files[0]) {
+            uploadCard(fileIdx, e.target.files[0]);
+        }
+    });
+
+    document.addEventListener('click', function(e) {
+        const saveIdx = e.target.getAttribute('data-ingest-save');
+        if (saveIdx !== null) { saveIngest(saveIdx); return; }
+        const delIdx = e.target.getAttribute('data-delete');
+        if (delIdx !== null) { deleteFile(delIdx, e.target.getAttribute('data-file-index')); return; }
+    });
+
+    document.addEventListener('dragover', function(e) {
+        const drop = e.target.closest('[data-drop]');
+        if (drop) { e.preventDefault(); drop.classList.add('dragover'); }
+    });
+    document.addEventListener('dragleave', function(e) {
+        const drop = e.target.closest('[data-drop]');
+        if (drop) drop.classList.remove('dragover');
+    });
+    document.addEventListener('drop', function(e) {
+        const drop = e.target.closest('[data-drop]');
+        if (!drop) return;
+        e.preventDefault();
+        drop.classList.remove('dragover');
+        const idx = drop.getAttribute('data-drop');
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (file) uploadCard(idx, file);
+    });
+
+    loadCards();
+    </script>
+</body>
+</html>

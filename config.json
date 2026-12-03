@@ -12,6 +12,10 @@
         }
     ],
     "manifest_path": "/manifest.json",
+    "target_projects": [],
+    "target_ingest": {
+        "poll_interval_s": 5
+    },
     "device_username": "",
     "device_password": "",
     "device_http_port": 80,

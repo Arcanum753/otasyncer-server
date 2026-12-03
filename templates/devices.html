@@ -12,6 +12,7 @@
         <div>
             <a href="/">Main</a>
             <a href="/devices" class="active">Devices</a>
+            <a href="/target-firmwares">Target Firmwares</a>
             <a href="/backups">Backups</a>
             <a href="/udp-settings">UDP Settings</a>
         </div>
@@ -188,6 +189,7 @@
         html += '<th class="select-col"><input type="checkbox" id="select-all" title="Select all visible"></th>';
         html += '<th class="device-policy-col" title="Разрешить автообновление файловой системы">Обновление ФС</th>';
         html += '<th class="device-policy-col" title="Разрешить автообновление прошивки">Обновление прошивки</th>';
+        html += '<th class="device-policy-col" title="Разрешить автообновление прошивки целевого МК">Обновление целевого МК</th>';
         visibleFields.forEach(field => {
             html += '<th>' + (COL_LABELS[field] || field) + '</th>';
         });
@@ -206,7 +208,7 @@
         const visibleFields = getVisibleFields();
         renderHeader(visibleFields);
 
-        const columnsCount = 3 + visibleFields.length;
+        const columnsCount = 4 + visibleFields.length;
         const scrollLeft = wrapper.scrollLeft;
         const scrollTop = wrapper.scrollTop;
 
@@ -230,6 +232,11 @@
                      + '<input type="checkbox" class="update-policy-cb" data-mac="' + dev.mac + '" data-field="fw"'
                      + (dev.allowFwUpdate ? ' checked' : '')
                      + ' title="Разрешить автообновление прошивки" onchange="setUpdatePolicy(this)">'
+                     + '</td>';
+                html += '<td class="device-policy-col">'
+                     + '<input type="checkbox" class="update-policy-cb" data-mac="' + dev.mac + '" data-field="target"'
+                     + (dev.allowTargetProgUpdate ? ' checked' : '')
+                     + ' title="Разрешить автообновление прошивки целевого МК" onchange="setUpdatePolicy(this)">'
                      + '</td>';
                 visibleFields.forEach(field => {
                     let value = '';
@@ -268,7 +275,7 @@
         const visibleFields = getVisibleFields();
         renderHeader(visibleFields);
 
-        const columnsCount = 3 + visibleFields.length;
+        const columnsCount = 4 + visibleFields.length;
         const scrollLeft = wrapper ? wrapper.scrollLeft : 0;
         const message = err && err.message ? err.message : String(err);
         tbody.innerHTML = '<tr><td class="devices-empty-cell devices-error-cell" colspan="' + columnsCount + '">'
@@ -564,7 +571,10 @@
         const prevValue = !value;
         const status = document.getElementById('probe-status');
 
-        const body = field === 'fw' ? { allowFwUpdate: value } : { allowFsUpdate: value };
+        let body = {};
+        if (field === 'fw') body = { allowFwUpdate: value };
+        else if (field === 'fs') body = { allowFsUpdate: value };
+        else body = { allowTargetProgUpdate: value };
 
         fetch('/api/device/' + encodeURIComponent(mac) + '/update-policy', {
             method: 'POST',

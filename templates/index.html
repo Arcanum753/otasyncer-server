@@ -12,6 +12,7 @@
         <div>
             <a href="/" class="active">Main</a>
             <a href="/devices">Devices</a>
+            <a href="/target-firmwares">Target Firmwares</a>
             <a href="/backups">Backups</a>
             <a href="/udp-settings">UDP Settings</a>
         </div>
@@ -104,9 +105,13 @@
             <tr>
                 <td style="font-family:monospace; font-size:13px;">{{ file.name }}</td>
                 <td>
-                    <span class="type-badge {% if file.type == 'firmware' %}type-badge-firmware{% else %}type-badge-filesystem{% endif %}">
-                        {{ file.type }}
-                    </span>
+                    {% if file.type == 'target' %}
+                    <span class="type-badge">{{ file.type }}</span>
+                    {% elif file.type == 'firmware' %}
+                    <span class="type-badge type-badge-firmware">{{ file.type }}</span>
+                    {% else %}
+                    <span class="type-badge type-badge-filesystem">{{ file.type }}</span>
+                    {% endif %}
                 </td>
                 <td>{{ "{:,.0f}".format(file.size / 1024) }} KB</td>
                 <td style="font-family:monospace; font-size:11px; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{ file.md5 }}</td>

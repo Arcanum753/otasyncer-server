@@ -1,0 +1,164 @@
+import os
+import shutil
+
+import pytest
+
+import smoke_test
+
+
+app = smoke_test.app
+
+
+@pytest.fixture(autouse=True)
+def target_env():
+    target_dir = os.path.join(smoke_test.TEST_DIR, "target_firmware")
+    shutil.rmtree(target_dir, ignore_errors=True)
+    os.makedirs(target_dir, exist_ok=True)
+    app.config["firmware_dirs"] = [{"path": target_dir, "delete_old_versions": False}]
+    app.config["target_projects"] = []
+    app.config["target_ingest"] = {"poll_interval_s": 2}
+    assert app.save_config(app.config)
+    app._TARGET_INGEST_SNAPSHOT.clear()
+    app._TARGET_INGEST_STATUS.clear()
+    app.device_storage.clear_all()
+    yield target_dir
+
+
+def _write_hex(path, text=":00000001FF\n"):
+    with open(path, "w", encoding="ascii") as f:
+        f.write(text)
+
+
+def test_page_and_menu(target_env):
+    client = app.app.test_client()
+    r = client.get("/target-firmwares")
+    assert r.status_code == 200
+    assert b"Target Firmwares" in r.data
+    assert client.get("/devices").status_code == 200
+
+
+def test_create_duplicate_and_length(target_env):
+    card = app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
+    assert card["version"] == "1.0.0"
+    assert app.find_target_project("ATmega328P", "MyAVRProj") is not None
+
+    with pytest.raises(ValueError, match="already exists"):
+        app.create_target_project("ATmega328P", "MyAVRProj", "1.0.1")
+
+    with pytest.raises(ValueError, match="длиннее"):
+        app.create_target_project("ATmega328P", "Project_Name_16X", "1.0.0")
+
+
+def test_upload_increment_name_and_delete(target_env):
+    app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
+
+    rec = app.add_target_file("ATmega328P", "MyAVRProj", src)
+    assert rec["version"] == "1.0.1"
+    assert rec["filename"] == "ATmega328P-MyAVRProj-1.0.1.hex"
+    assert len(rec["filename"]) == 30
+    assert os.path.isfile(os.path.join(target_env, rec["filename"]))
+    assert rec["md5"]
+    assert app.find_target_project("ATmega328P", "MyAVRProj")["version"] == "1.0.1"
+
+    files = app.target_files_for_project("ATmega328P", "MyAVRProj")
+    assert [f["version"] for f in files] == ["1.0.1"]
+    assert app.latest_target_firmware("ATmega328P", "MyAVRProj")["version"] == "1.0.1"
+
+    app.delete_target_file("ATmega328P", "MyAVRProj", rec["filename"])
+    assert not os.path.exists(os.path.join(target_env, rec["filename"]))
+    # Удаление файла не откатывает выданную версию.
+    assert app.find_target_project("ATmega328P", "MyAVRProj")["version"] == "1.0.1"
+
+
+def test_manifest_policy_and_version(target_env):
+    app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("ATmega328P", "MyAVRProj", src)
+
+    mac = "58:2A:BD:00:00:01"
+    app.device_storage.update_device({
+        "mac": mac, "deviceName": "TargetDevice", "deviceSerial": "T01",
+        "ip": "127.0.0.1", "target": "esp32-isp-progclient",
+    })
+    client = app.app.test_client()
+
+    # По умолчанию обновление целевого МК запрещено.
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=MyAVRProj&ver=1.0.0&mac={mac}")
+    assert r.status_code == 200
+    assert r.get_json()["has_file"] is False
+
+    app.device_storage.set_update_policy(mac, target=True)
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=MyAVRProj&ver=1.0.0&mac={mac}")
+    data = r.get_json()
+    assert data["has_file"] is True
+    assert data["version"] == "1.0.1"
+    assert data["filename"] == rec["filename"]
+    assert data["md5"] == rec["md5"]
+    assert data["url"] == "/firmware/" + rec["filename"]
+
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=MyAVRProj&ver=1.0.1&mac={mac}")
+    assert r.get_json()["has_file"] is False
+
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=MyAVRProj&ver=9.9.9&mac={mac}")
+    assert r.get_json()["has_file"] is False
+
+
+def test_target_ingest_candidate_and_md5_skip(target_env):
+    app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
+    old = os.path.join(target_env, "old.hex")
+    new = os.path.join(target_env, "new.hex")
+    _write_hex(old, ":00000001FF\n")
+    _write_hex(new, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
+
+    # make old newer than new
+    os.utime(old, (1, 1))
+    os.utime(new, (2, 2))
+    assert app._target_ingest_candidate(target_env) == new
+
+    rec = app.add_target_file("ATmega328P", "MyAVRProj", new)
+    latest = app.latest_target_firmware("ATmega328P", "MyAVRProj")
+    assert latest["md5"] == rec["md5"]
+    # Тот же MD5 не должен создавать новую версию (это проверяет worker).
+    assert latest["md5"] == app.calculate_md5(new)
+
+
+def test_cleanup_preserves_target_policy(target_env):
+    from datetime import datetime, timedelta, timezone
+    mac = "58:2A:BD:00:00:02"
+    app.device_storage.update_device({
+        "mac": mac, "deviceName": "OldTarget", "deviceSerial": "T02",
+        "ip": "127.0.0.2", "target": "esp32-isp-progclient",
+    })
+    dev = app.device_storage.get_device_by_mac(mac)
+    dev.lastSeen = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+    app.device_storage._save()
+    app.device_storage.set_update_policy(mac, target=True)
+    dev.lastSeen = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+    app.device_storage._save()
+    app.device_storage.cleanup_old()
+    assert app.device_storage.get_device_by_mac(mac) is not None
+
+
+def test_auto_ingest_waits_for_stable_file(target_env):
+    import time
+    app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
+    app.set_target_ingest("ATmega328P", "MyAVRProj", True, target_env)
+    src = os.path.join(target_env, "build.hex")
+    _write_hex(src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
+    past = time.time() - 5
+    os.utime(src, (past, past))
+
+    app.target_ingest_once()
+    assert app.target_files_for_project("ATmega328P", "MyAVRProj") == []
+
+    app.target_ingest_once()
+    files = app.target_files_for_project("ATmega328P", "MyAVRProj")
+    assert len(files) == 1
+    assert files[0]["version"] == "1.0.1"
+
+    # Тот же MD5 на следующем проходе не создаёт новую версию.
+    app.target_ingest_once()
+    assert len(app.target_files_for_project("ATmega328P", "MyAVRProj")) == 1

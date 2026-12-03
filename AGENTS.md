@@ -35,7 +35,7 @@ python app.py
 
 | Компонент | Что делает |
 |---|---|
-| `DeviceInfo` (dataclass) | Модель устройства из UDP-пакета; служебные поля `lastSeen`, `isOnline`, `allowFsUpdate`, `allowFwUpdate` |
+| `DeviceInfo` (dataclass) | Модель устройства из UDP-пакета; служебные поля `lastSeen`, `isOnline`, `allowFsUpdate`, `allowFwUpdate`, `allowTargetProgUpdate` |
 | `DeviceStorage` | Персистентное хранилище устройств (`devices_db.json`), потокобезопасно (`threading.Lock`) |
 | `EventLog` | Кольцевой буфер последних событий (in-memory) |
 | `SseManager` | Рассылка событий браузерам по Server-Sent Events (`/api/events`) |
@@ -70,11 +70,27 @@ python app.py
 Ограничения (без правки прошивки):
 - если IP устройства сменился (DHCP) и запись не совпала, применяется «запрещено всё»;
 - запись с явным разрешением обновлений **не удаляется** фоновой очисткой
-  (`cleanup_old` сохраняет устройства, у которых `allowFsUpdate`/`allowFwUpdate`
-  хотя бы один `True`) — иначе явное разрешение терялось бы при возврате устройства.
+  (`cleanup_old` сохраняет устройства, у которых `allowFsUpdate`/`allowFwUpdate`/
+  `allowTargetProgUpdate` хотя бы один `True`) — иначе явное разрешение терялось бы
+  при возврате устройства.
 
 Управление политикой: `POST /api/device/<mac>/update-policy`
-с частичным JSON `{"allowFwUpdate": bool, "allowFsUpdate": bool}`.
+с частичным JSON `{"allowFwUpdate": bool, "allowFsUpdate": bool, "allowTargetProgUpdate": bool}`.
+Третья галочка — **«Обновление целевого МК»**; при `true` устройству разрешена выдача
+`/prog-manifest.json`.
+
+## Хостинг целевых прошивок
+
+Карточки проектов хранятся в `config.json` (`target_projects`: `chip`, `project`,
+`version`, `auto_ingest{enabled,path}`). Файлы лежат в первом `firmware_dirs` и имеют имя
+`{chip}-{project}-{version}.{hex|bin}` (≤30 символов). Версии числовые точечные,
+автоинкремент последнего сегмента; удаление файла не уменьшает счётчик. Ручная загрузка
+и автоподхват используют общий `add_target_file`.
+
+Автоподхват (`target_ingest`) — daemon-поток: для включённых карточек берёт самый свежий
+`.hex/.bin` из папки, ждёт стабильности `(size, mtime)` между двумя проверками и возраст
+`mtime >= 1.5 s`, затем сравнивает MD5 с последней hosted-версией; совпадение — пропуск.
+Тесты: `tests/test_target_firmwares.py`.
 
 ## Версионные бэкапы (snapshots)
 
@@ -122,9 +138,14 @@ FS-обновление с сохранением настроек: `POST /api/d
 ## Ключевые HTTP-эндпоинты
 
 - `GET /manifest.json` — манифест для OTA-клиента (см. выше)
+- `GET /prog-manifest.json?chip=&project=&ver=&mac=` — манифест целевой прошивки для
+  `module_progclient` (проверяет `allowTargetProgUpdate`)
 - `GET /firmware/<filename>` — скачивание бинарника
 - `POST /upload`, `POST /delete/<filename>` — загрузка/удаление файлов прошивок
+- `GET /target-firmwares` + `/api/target-firmwares/*` — карточки `(chip, project)`,
+  загрузка `.hex/.bin`, версии и автоподхват из папки
 - `GET/POST /api/devices`, `GET /api/device/<mac>`, `POST /api/device/<mac>/update-policy`
+  (поля `allowFwUpdate`, `allowFsUpdate`, `allowTargetProgUpdate`)
 - `POST /api/devices/backup`, `GET /api/devices/backup/status` — versioned-снимки
 - `GET /api/backups` (+ `/<id>`, `/<id>/file`, `/<id>/restore`, delete), `/backups`
 - `POST /api/devices/fs-update`, `GET /api/devices/fs-update/status`, `POST /api/devices/fs-restore`
