@@ -81,12 +81,28 @@ python app.py
 
 ## Хостинг целевых прошивок
 
-Карточки проектов хранятся в `config.json` (`target_projects`: `chip`, `project`,
-`version`, `auto_ingest{enabled,path}`). Файлы лежат в первом `firmware_dirs` и имеют имя
+Карточки проектов хранятся **по одной на файл** в `target_projects/`:
+`<chip>-<project>.json` (поля `chip`, `project`, `version`, `auto_ingest{enabled,path}`).
+Рядом лежит лог `<chip>-<project>.log.json` с последними событиями устройства
+(`downloaded`, `flashed` с `ok`/`error`), ограничение — 200 событий на карточку.
+`config.json:target_projects` больше не используется; при первом запуске старый список
+однократно переносится в файлы и удаляется из `config.json`.
+
+Файлы прошивок лежат в первом `firmware_dirs` и имеют имя
 `{chip}-{project}-{version}.{hex|bin}` (≤30 символов). Версии числовые точечные,
 автоинкремент последнего сегмента с сохранением ведущих нулей (`0.00` → `0.01`,
 `1.0.09` → `1.0.10`); удаление файла не уменьшает счётчик. Ручная загрузка
 и автоподхват используют общий `add_target_file`.
+
+Удаление карточки — мягкое: `POST /api/target-firmwares/delete-card` перемещает
+`card.json`, `log.json` и все hosted-файлы в
+`deleted/<chip>-<project>__<YYYYMMDD_HHMMSS>/` (`firmware/` внутри). Ничего не стирается.
+
+События от устройства принимает `POST /api/target-firmwares/report`
+(`event=downloaded|flashed`, `mac`, `chip`, `project`, `version`, `filename`, `ok`, `error`).
+`module_progclient` отправляет `downloaded` после успешной загрузки и проверки MD5,
+`flashed` — после `prog_status=ok` или ошибки прошивки. Полный лог отдаётся по
+`GET /target-firmwares/log/<chip>/<project>`.
 
 Автоподхват (`target_ingest`) — daemon-поток: для включённых карточек берёт самый свежий
 `.hex/.bin` из папки, ждёт стабильности `(size, mtime)` между двумя проверками и возраст
@@ -144,7 +160,10 @@ FS-обновление с сохранением настроек: `POST /api/d
 - `GET /firmware/<filename>` — скачивание бинарника
 - `POST /upload`, `POST /delete/<filename>` — загрузка/удаление файлов прошивок
 - `GET /target-firmwares` + `/api/target-firmwares/*` — карточки `(chip, project)`,
-  загрузка `.hex/.bin`, версии и автоподхват из папки
+  загрузка `.hex/.bin`, версии, автоподхват и лог устройства
+- `POST /api/target-firmwares/report` — событие `downloaded`/`flashed` от `module_progclient`
+- `POST /api/target-firmwares/delete-card` — мягко переместить карточку и файлы в `deleted/`
+- `GET /target-firmwares/log/<chip>/<project>` — полный JSON-лог карточки
 - `GET/POST /api/devices`, `GET /api/device/<mac>`, `POST /api/device/<mac>/update-policy`
   (поля `allowFwUpdate`, `allowFsUpdate`, `allowTargetProgUpdate`)
 - `POST /api/devices/backup`, `GET /api/devices/backup/status` — versioned-снимки

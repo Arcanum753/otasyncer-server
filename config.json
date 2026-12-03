@@ -12,7 +12,7 @@
         }
     ],
     "manifest_path": "/manifest.json",
-    "target_projects": [],
+    "manifest": {},
     "target_ingest": {
         "poll_interval_s": 5
     },
@@ -27,8 +27,16 @@
         "max_file_bytes": 1048576,
         "keep_manual": 10,
         "restore_verify": "size",
-        "include_patterns": ["/config_*.json", "/secret.json", "/macros/*.lua", "/avrisp.json"],
-        "exclude_patterns": ["/_version_fs.json", "/*_cfg.json"],
+        "include_patterns": [
+            "/config_*.json",
+            "/secret.json",
+            "/macros/*.lua",
+            "/avrisp.json"
+        ],
+        "exclude_patterns": [
+            "/_version_fs.json",
+            "/*_cfg.json"
+        ],
         "extra_config_files": []
     },
     "fs_update": {

@@ -5,25 +5,43 @@
     <meta http-equiv="Content-type" content="text/html; charset=utf-8">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <style>
-        .tf-wrap { width: 96%; margin: 0 auto; }
-        .tf-create { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 12px 0; }
-        .tf-create input { width: 160px; }
-        .tf-card { border: 1px solid #ddd; border-radius: 8px; margin: 14px 0; padding: 12px; background: #fafafa; }
-        .tf-card-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
-        .tf-card-head h3 { margin: 0; font-size: 17px; }
+        .tf-wrap { width: auto; max-width: 760px; margin: 0 auto; padding: 0 10px; }
+        .tf-create { display: flex; gap: 10px; justify-content: center; align-items: flex-start; flex-wrap: wrap; margin: 12px 0; }
+        .tf-field { display: flex; flex-direction: column; width: 190px; text-align: left; }
+        .tf-label { font-weight: bold; font-size: 12px; color: #444; margin-bottom: 3px; }
+        .tf-hint { font-size: 11px; color: #777; line-height: 1.25; margin-top: 3px; }
+        .tf-create input { width: 180px; }
+        .tf-create .button { margin-top: 17px; }
+        .tf-card { border: 1px solid #ddd; border-radius: 8px; margin: 14px 0; padding: 10px; background: #fafafa; }
+        .tf-card-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+        .tf-card-head h3 { margin: 0; font-size: 16px; }
+        .tf-card-delete { margin-left: auto; }
         .tf-badge { background: #eef; border-radius: 4px; padding: 2px 6px; font-size: 12px; }
-        .tf-drop { border: 2px dashed #9aa7e8; border-radius: 8px; padding: 14px; margin: 10px 0; text-align: center; color: #555; background: #fff; }
+        .tf-drop { border: 2px dashed #9aa7e8; border-radius: 8px; padding: 10px; margin: 10px 0; text-align: center; color: #555; background: #fff; }
         .tf-drop.dragover { background: #eef1ff; border-color: #5566cc; }
         .tf-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin: 8px 0; }
-        .tf-row input[type=text] { width: 360px; max-width: 100%; }
+        .tf-row input[type=text] { width: 320px; max-width: 100%; }
+        .tf-version-field { display: inline-flex; flex-direction: column; vertical-align: middle; margin: 4px 6px; text-align: left; }
+        .tf-version-field input { width: 130px; }
         .tf-status { font-size: 13px; color: #666; min-height: 18px; }
+        .tf-table-wrap { overflow-x: auto; }
         .tf-table { width: 100%; border-collapse: collapse; margin-top: 8px; }
         .tf-table th, .tf-table td { border-bottom: 1px solid #ddd; padding: 5px; font-size: 13px; text-align: left; }
         .tf-table td.num { text-align: right; }
         .tf-mono { font-family: monospace; font-size: 12px; }
         .tf-empty { color: #888; text-align: center; padding: 10px; }
         .tf-error { color: #b00020; }
+        .tf-fail { color: #b00020; }
         .tf-ok { color: #147a28; }
+        .tf-events { background: #fff; border: 1px solid #e0e0e0; border-radius: 6px; padding: 8px; margin: 8px 0; font-size: 12px; }
+        .tf-summary-row { display: flex; flex-direction: column; gap: 3px; margin-bottom: 6px; }
+        .tf-summary-item { color: #444; }
+        .tf-event { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 3px 0; border-top: 1px solid #eee; }
+        .tf-event-time { color: #777; white-space: nowrap; }
+        .tf-event-type { font-weight: bold; white-space: nowrap; }
+        .tf-event-device { color: #247; }
+        .tf-event-extra { color: #444; word-break: break-all; }
+        .tf-log-link { display: inline-block; margin-top: 6px; font-weight: bold; }
     </style>
 </head>
 <body>
@@ -46,9 +64,21 @@
 
     <div class="tf-wrap">
         <div class="tf-create">
-            <input type="text" id="new-chip" placeholder="chip (ATmega328P)" maxlength="24">
-            <input type="text" id="new-project" placeholder="project (MyAVRProj)" maxlength="16">
-            <input type="text" id="new-version" placeholder="version (1)" value="1" maxlength="16">
+            <label class="tf-field">
+                <span class="tf-label">Chip</span>
+                <input type="text" id="new-chip" placeholder="ATmega328P" maxlength="24">
+                <span class="tf-hint">Только A-Z, a-z, 0-9 и _. Например, ATmega328P.</span>
+            </label>
+            <label class="tf-field">
+                <span class="tf-label">Project</span>
+                <input type="text" id="new-project" placeholder="MyAVRProj" maxlength="16">
+                <span class="tf-hint">1-16 символов [A-Za-z0-9_]; входит в имя файла (≤30).</span>
+            </label>
+            <label class="tf-field">
+                <span class="tf-label">Version</span>
+                <input type="text" id="new-version" placeholder="1" value="1" maxlength="16">
+                <span class="tf-hint">Числовая версия: 1 или 1.0.2. Новая загрузка увеличит последний сегмент.</span>
+            </label>
             <button class="button" onclick="createCard()">Create project</button>
         </div>
         <div id="create-status" class="tf-status" style="text-align:center;"></div>
@@ -71,6 +101,12 @@
         return (n / (1024 * 1024)).toFixed(2) + ' MB';
     }
 
+    function fmtWhen(iso) {
+        if (!iso) return '-';
+        const date = new Date(iso);
+        return isNaN(date.getTime()) ? String(iso) : date.toLocaleString();
+    }
+
     function cardKey(chip, project) {
         return chip + '\u0000' + project;
     }
@@ -79,6 +115,47 @@
         if (!el) return;
         el.textContent = text || '';
         el.classList.toggle('tf-error', !!error);
+    }
+
+    function deviceLabel(event) {
+        return event.deviceName || event.mac || event.ip || 'unknown device';
+    }
+
+    function eventTitle(event) {
+        if (event.event === 'downloaded') return 'Downloaded';
+        if (event.event === 'flashed') return event.ok ? 'Flashed OK' : 'Flash FAILED';
+        return event.event || 'Event';
+    }
+
+    function eventClass(event) {
+        return event.event === 'flashed' && !event.ok ? 'tf-fail' : 'tf-ok';
+    }
+
+    function renderEventLine(event) {
+        let extra = '';
+        if (event.version) extra += 'v' + escapeHtml(event.version);
+        if (event.filename) extra += (extra ? ' · ' : '') + escapeHtml(event.filename);
+        if (event.event === 'flashed' && !event.ok && event.error) {
+            extra += (extra ? ' · ' : '') + escapeHtml(event.error);
+        }
+        return '<div class="tf-event">' +
+            '<span class="tf-event-time">' + escapeHtml(fmtWhen(event.timestamp)) + '</span>' +
+            '<span class="tf-event-type ' + eventClass(event) + '">' + escapeHtml(eventTitle(event)) + '</span>' +
+            '<span class="tf-event-device">' + escapeHtml(deviceLabel(event)) + '</span>' +
+            '<span class="tf-event-extra">' + extra + '</span>' +
+            '</div>';
+    }
+
+    function renderLast(label, event) {
+        if (!event) return '<div class="tf-summary-item">' + label + ': none</div>';
+        let text = label + ': ' + fmtWhen(event.timestamp) +
+            ' · ' + deviceLabel(event) +
+            (event.version ? ' · v' + event.version : '');
+        if (event.event === 'flashed') {
+            text += event.ok ? ' · OK' : ' · FAILED';
+            if (!event.ok && event.error) text += ' · ' + event.error;
+        }
+        return '<div class="tf-summary-item">' + escapeHtml(text) + '</div>';
     }
 
     function loadCards() {
@@ -108,16 +185,39 @@
             const auto = card.auto_ingest || {};
             const status = card.ingest_status || {};
             const latest = card.latest ? 'latest: ' + escapeHtml(card.latest.version) : 'no files';
+            const events = card.recent_events || [];
+            const eventCount = Number(card.event_count || 0);
             html += '<div class="tf-card" data-chip="' + chip + '" data-project="' + project + '">';
             html += '<div class="tf-card-head"><h3>' + chip + ' / ' + project + '</h3>';
             html += '<span class="tf-badge">version: ' + escapeHtml(card.version) + '</span>';
             html += '<span class="tf-badge">' + latest + '</span>';
-            html += '<span class="tf-badge">auto: ' + (auto.enabled ? 'on' : 'off') + '</span></div>';
+            html += '<span class="tf-badge">auto: ' + (auto.enabled ? 'on' : 'off') + '</span>';
+            html += '<button class="button-delete tf-card-delete" data-delete-card="' + idx + '">Delete card</button></div>';
+
+            html += '<div class="tf-events">';
+            html += '<div class="tf-summary-row">' +
+                renderLast('Last download', card.last_download) +
+                renderLast('Last flash', card.last_flash) +
+                '</div>';
+            if (events.length) {
+                events.forEach(event => { html += renderEventLine(event); });
+            } else {
+                html += '<div class="tf-empty">No device events yet</div>';
+            }
+            if (eventCount > 3 && card.log_url) {
+                html += '<a class="tf-log-link" href="' + escapeHtml(card.log_url) +
+                        '" target="_blank">Full log (' + eventCount + ')</a>';
+            }
+            html += '</div>';
 
             html += '<div class="tf-drop" data-drop="' + idx + '">';
             html += 'Перетащите .hex/.bin сюда или выберите файл: ';
             html += '<input type="file" accept=".hex,.bin" data-file="' + idx + '"> ';
-            html += '<input type="text" class="tf-version-input" data-version="' + idx + '" placeholder="version (авто)" style="width:120px;">';
+            html += '<label class="tf-version-field"><span class="tf-label">Version override</span>';
+            html += '<input type="text" class="tf-version-input" data-version="' + idx +
+                    '" placeholder="auto" maxlength="16">';
+            html += '<span class="tf-hint">Пусто = автоинкремент; иначе версия должна быть новее текущей.</span>';
+            html += '</label>';
             html += '</div>';
             html += '<div class="tf-status" id="status-' + idx + '"></div>';
 
@@ -129,7 +229,7 @@
             html += '<div class="tf-status">' + escapeHtml(status.last_check ? ('last check: ' + status.last_check) : '') +
                     (status.error ? ' — ' + escapeHtml(status.error) : '') + '</div>';
 
-            html += '<table class="tf-table"><thead><tr><th>Filename</th><th>Version</th><th class="num">Size</th><th>MD5</th><th>Actions</th></tr></thead><tbody>';
+            html += '<div class="tf-table-wrap"><table class="tf-table"><thead><tr><th>Filename</th><th>Version</th><th class="num">Size</th><th>MD5</th><th>Actions</th></tr></thead><tbody>';
             if (!card.files || !card.files.length) {
                 html += '<tr><td colspan="5" class="tf-empty">Нет загруженных версий</td></tr>';
             } else {
@@ -142,7 +242,7 @@
                             '">Delete</button></td></tr>';
                 });
             }
-            html += '</tbody></table></div>';
+            html += '</tbody></table></div></div>';
         });
         root.innerHTML = html;
     }
@@ -236,6 +336,26 @@
         }).catch(err => setStatus(st, 'Error: ' + err.message, true));
     }
 
+    function deleteCard(idx) {
+        const card = cardByIndex(idx);
+        if (!card) return;
+        if (!confirm('Удалить карточку ' + card.chip + ' / ' + card.project +
+                     '?\nКарточка, лог и файлы прошивок будут перемещены в deleted/.')) return;
+        const st = document.getElementById('create-status');
+        setStatus(st, 'Deleting card ' + card.chip + ' / ' + card.project + '...', false);
+        fetch('/api/target-firmwares/delete-card', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({chip: card.chip, project: card.project})
+        }).then(async r => {
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
+            setStatus(st, 'Deleted: ' + card.chip + ' / ' + card.project +
+                           ' (moved to deleted/)', false);
+            loadCards();
+        }).catch(err => setStatus(st, 'Error: ' + err.message, true));
+    }
+
     document.addEventListener('change', function(e) {
         const fileIdx = e.target.getAttribute('data-file');
         if (fileIdx !== null && e.target.files && e.target.files[0]) {
@@ -244,6 +364,8 @@
     });
 
     document.addEventListener('click', function(e) {
+        const cardDelIdx = e.target.getAttribute('data-delete-card');
+        if (cardDelIdx !== null) { deleteCard(cardDelIdx); return; }
         const saveIdx = e.target.getAttribute('data-ingest-save');
         if (saveIdx !== null) { saveIngest(saveIdx); return; }
         const delIdx = e.target.getAttribute('data-delete');

@@ -1,4 +1,5 @@
 import os
+import json
 import shutil
 
 import pytest
@@ -14,8 +15,10 @@ def target_env():
     target_dir = os.path.join(smoke_test.TEST_DIR, "target_firmware")
     shutil.rmtree(target_dir, ignore_errors=True)
     os.makedirs(target_dir, exist_ok=True)
+    shutil.rmtree(app.TARGET_PROJECTS_DIR, ignore_errors=True)
+    shutil.rmtree(app.TARGET_DELETED_DIR, ignore_errors=True)
+    os.makedirs(app.TARGET_PROJECTS_DIR, exist_ok=True)
     app.config["firmware_dirs"] = [{"path": target_dir, "delete_old_versions": False}]
-    app.config["target_projects"] = []
     app.config["target_ingest"] = {"poll_interval_s": 2}
     assert app.save_config(app.config)
     app._TARGET_INGEST_SNAPSHOT.clear()
@@ -47,6 +50,7 @@ def test_create_duplicate_and_length(target_env):
     card = app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
     assert card["version"] == "1.0.0"
     assert app.find_target_project("ATmega328P", "MyAVRProj") is not None
+    assert os.path.isfile(app._target_card_path("ATmega328P", "MyAVRProj"))
 
     with pytest.raises(ValueError, match="already exists"):
         app.create_target_project("ATmega328P", "MyAVRProj", "1.0.1")
@@ -112,6 +116,51 @@ def test_manifest_policy_and_version(target_env):
     assert r.get_json()["has_file"] is False
 
 
+def test_manifest_and_report_ignore_chip_case(target_env):
+    """Устройство может слать chip/project в другом регистре, чем карточка."""
+    app.create_target_project("Atmega328P", "CaseProj", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("Atmega328P", "CaseProj", src)
+
+    mac = "58:2A:BD:00:00:04"
+    app.device_storage.update_device({
+        "mac": mac, "deviceName": "CaseDevice", "deviceSerial": "C04",
+        "ip": "127.0.0.4", "target": "esp32-isp-progclient",
+    })
+    app.device_storage.set_update_policy(mac, target=True)
+    client = app.app.test_client()
+
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=caseproj&ver=&mac={mac}")
+    data = r.get_json()
+    assert data["has_file"] is True
+    assert data["chip"] == "Atmega328P"
+    assert data["project"] == "CaseProj"
+    assert data["filename"] == rec["filename"]
+
+    # Отчёт в другом регистре принимается и пишется в лог карточки.
+    r = client.post("/api/target-firmwares/report", json={
+        "mac": mac, "chip": "ATmega328P", "project": "CASEPROJ",
+        "version": rec["version"], "filename": rec["filename"],
+        "event": "downloaded", "ok": True,
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+
+    # Пустой version (старый клиент) выводится из имени файла.
+    r = client.post("/api/target-firmwares/report", json={
+        "mac": mac, "chip": "ATmega328P", "project": "CaseProj",
+        "version": "", "filename": rec["filename"],
+        "event": "flashed", "ok": True,
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+
+    log = app._read_target_log("Atmega328P", "CaseProj")
+    assert len(log["events"]) == 2
+    assert log["events"][0]["chip"] == "Atmega328P"
+    assert log["events"][0]["project"] == "CaseProj"
+    assert log["events"][1]["version"] == rec["version"]
+
+
 def test_target_ingest_candidate_and_md5_skip(target_env):
     app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
     old = os.path.join(target_env, "old.hex")
@@ -168,3 +217,145 @@ def test_auto_ingest_waits_for_stable_file(target_env):
     # Тот же MD5 на следующем проходе не создаёт новую версию.
     app.target_ingest_once()
     assert len(app.target_files_for_project("ATmega328P", "MyAVRProj")) == 1
+
+
+def test_report_events_and_log_file(target_env):
+    app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("ATmega328P", "MyAVRProj", src)
+
+    mac = "58:2A:BD:00:00:03"
+    app.device_storage.update_device({
+        "mac": mac, "deviceName": "TargetDevice", "deviceSerial": "T03",
+        "ip": "127.0.0.3", "target": "esp32-isp-progclient",
+    })
+    client = app.app.test_client()
+    payload = {
+        "mac": mac, "chip": "ATmega328P", "project": "MyAVRProj",
+        "version": rec["version"], "filename": rec["filename"],
+    }
+
+    events = [
+        {"event": "downloaded", "ok": True},
+        {"event": "flashed", "ok": True},
+        {"event": "downloaded", "ok": True},
+        {"event": "flashed", "ok": False, "error": "verify failed"},
+    ]
+    for item in events:
+        r = client.post("/api/target-firmwares/report", json={**payload, **item})
+        assert r.status_code == 200, (r.status_code, r.data)
+        assert r.get_json()["success"]
+
+    log = app._read_target_log("ATmega328P", "MyAVRProj")
+    assert len(log["events"]) == 4
+    assert log["events"][0]["event"] == "downloaded"
+    assert log["events"][0]["deviceName"] == "TargetDevice"
+    assert log["events"][-1]["ok"] is False
+    assert log["events"][-1]["error"] == "verify failed"
+
+    data = client.get("/api/target-firmwares").get_json()
+    card = data["cards"][0]
+    assert card["event_count"] == 4
+    assert len(card["recent_events"]) == 3
+    assert card["recent_events"][0]["event"] == "flashed"
+    assert card["recent_events"][0]["ok"] is False
+    assert card["last_download"]["event"] == "downloaded"
+    assert card["last_flash"]["ok"] is False
+    assert card["last_flash"]["error"] == "verify failed"
+    assert card["log_url"].startswith("/target-firmwares/log/")
+
+    log_resp = client.get(card["log_url"])
+    assert log_resp.status_code == 200
+    assert len(log_resp.get_json()["events"]) == 4
+
+    r = client.post("/api/target-firmwares/report", json={
+        **payload, "project": "Missing", "event": "downloaded", "ok": True,
+    })
+    assert r.status_code == 404
+
+
+def test_delete_card_moves_everything_to_deleted(target_env):
+    app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("ATmega328P", "MyAVRProj", src)
+    card_path = app._target_card_path("ATmega328P", "MyAVRProj")
+    log_path = app._target_log_path("ATmega328P", "MyAVRProj")
+    app._append_target_event("ATmega328P", "MyAVRProj", {
+        "event": "downloaded", "ok": True, "version": rec["version"],
+        "filename": rec["filename"],
+    })
+
+    # Вторая копия файла в другом firmware_dirs тоже должна переехать.
+    second_dir = os.path.join(smoke_test.TEST_DIR, "target_firmware_extra")
+    shutil.rmtree(second_dir, ignore_errors=True)
+    os.makedirs(second_dir, exist_ok=True)
+    shutil.copyfile(os.path.join(target_env, rec["filename"]),
+                    os.path.join(second_dir, rec["filename"]))
+    app.config["firmware_dirs"].append({"path": second_dir, "delete_old_versions": False})
+    assert app.save_config(app.config)
+
+    client = app.app.test_client()
+    r = client.post("/api/target-firmwares/delete-card", json={
+        "chip": "ATmega328P", "project": "MyAVRProj",
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+    data = r.get_json()
+    assert data["success"] is True
+    assert data["files"] == 2
+    assert app.find_target_project("ATmega328P", "MyAVRProj") is None
+    assert not os.path.exists(card_path)
+    assert not os.path.exists(log_path)
+    assert not os.path.exists(os.path.join(target_env, rec["filename"]))
+    assert not os.path.exists(os.path.join(second_dir, rec["filename"]))
+
+    dest = data["folder"]
+    assert os.path.isfile(os.path.join(dest, "card.json"))
+    assert os.path.isfile(os.path.join(dest, "log.json"))
+    assert len(os.listdir(os.path.join(dest, "firmware"))) == 2
+
+
+def test_legacy_target_projects_migrate_once(target_env):
+    shutil.rmtree(app.TARGET_PROJECTS_DIR, ignore_errors=True)
+    app._migrate_legacy_target_projects([{
+        "chip": "ATmega328P",
+        "project": "Legacy",
+        "version": "1.0.0",
+        "auto_ingest": {"enabled": False, "path": ""},
+    }])
+    card = app.find_target_project("ATmega328P", "Legacy")
+    assert card is not None
+    assert card["version"] == "1.0.0"
+    assert os.path.isfile(app._target_card_path("ATmega328P", "Legacy"))
+
+    # Повторный перенос не дублирует и не перезаписывает каталог.
+    app._migrate_legacy_target_projects([{
+        "chip": "ATmega328P", "project": "Other", "version": "1",
+    }])
+    assert app.find_target_project("ATmega328P", "Other") is None
+
+
+def test_load_config_migrates_legacy_key(target_env, monkeypatch):
+    shutil.rmtree(app.TARGET_PROJECTS_DIR, ignore_errors=True)
+    legacy_path = os.path.join(smoke_test.TEST_DIR, "legacy_config.json")
+    with open(legacy_path, "w", encoding="utf-8") as f:
+        json.dump({
+            "host": "127.0.0.1",
+            "port": 18080,
+            "firmware_dirs": [{"path": target_env, "delete_old_versions": False}],
+            "target_projects": [{
+                "chip": "ATmega328P",
+                "project": "LegacyLoad",
+                "version": "1.0.0",
+                "auto_ingest": {"enabled": False, "path": ""},
+            }],
+        }, f)
+    monkeypatch.setattr(app, "CONFIG_FILE", legacy_path)
+
+    cfg = app.load_config()
+    assert "target_projects" not in cfg
+    assert app.find_target_project("ATmega328P", "LegacyLoad") is not None
+    with open(legacy_path, encoding="utf-8") as f:
+        saved = json.load(f)
+    assert "target_projects" not in saved

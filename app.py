@@ -43,8 +43,14 @@ DEVICES_DB_FILE = os.environ.get('OTASYNCER_DEVICES_DB', 'devices_db.json')
 DISPLAY_FORMAT_FILE = 'display_format.json'
 TEST_MODE = os.environ.get('OTASYNCER_TEST') == '1'
 
+# Каталоги целевых карточек и мягко удалённых карточек — рядом с config.json.
+BASE_DIR = os.path.dirname(os.path.abspath(CONFIG_FILE))
+TARGET_PROJECTS_DIR = os.path.join(BASE_DIR, "target_projects")
+TARGET_DELETED_DIR = os.path.join(BASE_DIR, "deleted")
+
 # Максимальное количество записей в логе событий
 MAX_EVENT_LOG_SIZE = 200
+TARGET_LOG_MAX_EVENTS = 200
 
 # Ограничение имени файла на ESP/LittleFS (см. MAX_FILENAME_LEN в module_prog).
 TARGET_FILENAME_MAX_LEN = 30
@@ -59,7 +65,6 @@ DEFAULT_CONFIG = {
     "firmware_dirs": [{"path": "./firmware", "delete_old_versions": False}],
     "manifest_path": "/manifest.json",
     "manifest": {},
-    "target_projects": [],
     "target_ingest": {"poll_interval_s": 5},
     "device_username": "",
     "device_password": "",
@@ -831,24 +836,192 @@ def normalize_target_ingest(value) -> dict:
 
 
 def get_target_projects() -> list:
-    """Потокобезопасно получить копию карточек."""
+    """Прочитать все карточки с диска (потокобезопасно)."""
     with _TARGET_LOCK:
-        return copy.deepcopy(normalize_target_projects(config.get("target_projects", [])))
+        return _list_cards()
 
 
 def find_target_project(chip: str, project: str) -> Optional[dict]:
-    """Найти карточку по паре (chip, project)."""
-    for card in get_target_projects():
-        if card["chip"] == chip and card["project"] == project:
+    """Найти карточку по паре (chip, project); регистр не учитывается."""
+    chip = (chip or "").strip()
+    project = (project or "").strip()
+    try:
+        path = _target_card_path(chip, project)
+    except ValueError:
+        return None
+    with _TARGET_LOCK:
+        card = _read_card(path)
+        if card is not None:
             return card
+        # Точного совпадения нет — ищем без учёта регистра (чип устройства
+        # может отличаться регистром от имени карточки).
+        low_chip = chip.lower()
+        low_project = project.lower()
+        for other_path in _target_card_paths():
+            other = _read_card(other_path)
+            if other is None:
+                continue
+            if (other["chip"].lower() == low_chip
+                    and other["project"].lower() == low_project):
+                return other
     return None
 
 
 def save_target_projects(projects: list) -> bool:
-    """Сохранить карточки в config.json и обновить in-memory config."""
+    """Перезаписать каталог карточек указанным списком."""
+    cards = normalize_target_projects(projects)
     with _TARGET_LOCK:
-        config["target_projects"] = normalize_target_projects(projects)
-        return save_config(config)
+        keep = set()
+        for card in cards:
+            _save_card(card)
+            keep.add(os.path.abspath(_target_card_path(card["chip"], card["project"])))
+        for path in _target_card_paths():
+            if os.path.abspath(path) not in keep:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+    return True
+
+
+def _target_card_filename(chip: str, project: str) -> str:
+    """Имя JSON-файла карточки."""
+    return f"{chip}-{project}.json"
+
+
+def _target_card_path(chip: str, project: str) -> str:
+    """Путь к JSON-файлу карточки."""
+    if not _valid_target_token(chip) or not _valid_target_token(project, TARGET_PROJECT_MAX_LEN):
+        raise ValueError("bad target project name")
+    return os.path.join(TARGET_PROJECTS_DIR, _target_card_filename(chip, project))
+
+
+def _target_log_path(chip: str, project: str) -> str:
+    """Путь к JSON-файлу лога карточки."""
+    if not _valid_target_token(chip) or not _valid_target_token(project, TARGET_PROJECT_MAX_LEN):
+        raise ValueError("bad target project name")
+    return os.path.join(TARGET_PROJECTS_DIR, f"{chip}-{project}.log.json")
+
+
+def _atomic_write_json(path: str, data) -> None:
+    """Атомарно записать JSON-файл (через временный файл)."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def _read_card(path: str) -> Optional[dict]:
+    """Прочитать и нормализовать карточку из файла."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return _normalize_target_project(data)
+
+
+def _save_card(card: dict) -> None:
+    """Сохранить карточку в её JSON-файл."""
+    normalized = _normalize_target_project(card)
+    if normalized is None:
+        raise ValueError("invalid target project")
+    _atomic_write_json(_target_card_path(normalized["chip"], normalized["project"]), normalized)
+
+
+def _target_card_paths() -> list:
+    """Все файлы карточек в каталоге (без логов)."""
+    if not os.path.isdir(TARGET_PROJECTS_DIR):
+        return []
+    result = []
+    for name in sorted(os.listdir(TARGET_PROJECTS_DIR)):
+        if not name.endswith(".json") or name.endswith(".log.json"):
+            continue
+        result.append(os.path.join(TARGET_PROJECTS_DIR, name))
+    return result
+
+
+def _list_cards() -> list:
+    """Прочитать все карточки (вызывать под _TARGET_LOCK)."""
+    cards = []
+    for path in _target_card_paths():
+        card = _read_card(path)
+        if card is not None:
+            cards.append(card)
+    cards.sort(key=lambda c: (c["chip"], c["project"]))
+    return copy.deepcopy(cards)
+
+
+def _empty_target_log(chip: str, project: str) -> dict:
+    """Пустой лог карточки."""
+    return {"chip": chip, "project": project, "events": []}
+
+
+def _read_target_log(chip: str, project: str) -> dict:
+    """Прочитать лог карточки; отсутствующий/битый файл — пустой лог."""
+    try:
+        path = _target_log_path(chip, project)
+    except ValueError:
+        return _empty_target_log(chip, project)
+    with _TARGET_LOCK:
+        if not os.path.isfile(path):
+            return _empty_target_log(chip, project)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return _empty_target_log(chip, project)
+        events = data.get("events") if isinstance(data, dict) else None
+        return {
+            "chip": chip,
+            "project": project,
+            "events": events if isinstance(events, list) else [],
+        }
+
+
+def _append_target_event(chip: str, project: str, event: dict) -> dict:
+    """Добавить событие в лог карточки (с ограничением размера)."""
+    with _TARGET_LOCK:
+        log = _read_target_log(chip, project)
+        events = log["events"]
+        events.append(event)
+        if len(events) > TARGET_LOG_MAX_EVENTS:
+            log["events"] = events[-TARGET_LOG_MAX_EVENTS:]
+        _atomic_write_json(_target_log_path(chip, project), log)
+        return log
+
+
+def _target_log_summary(chip: str, project: str) -> dict:
+    """Последние события и сводка по логу для API карточек."""
+    events = _read_target_log(chip, project)["events"]
+    last_download = next((e for e in reversed(events) if e.get("event") == "downloaded"), None)
+    last_flash = next((e for e in reversed(events) if e.get("event") == "flashed"), None)
+    return {
+        "recent_events": list(reversed(events[-3:])),
+        "event_count": len(events),
+        "last_download": last_download,
+        "last_flash": last_flash,
+        "log_url": f"/target-firmwares/log/{quote(chip)}/{quote(project)}",
+    }
+
+
+def _migrate_legacy_target_projects(value) -> None:
+    """Однократно перенести target_projects из config.json в файлы карточек."""
+    cards = normalize_target_projects(value)
+    if not cards:
+        return
+    with _TARGET_LOCK:
+        if _list_cards():
+            return
+        for card in cards:
+            try:
+                _save_card(card)
+            except ValueError:
+                # Битую старую карточку пропускаем, чтобы не ломать запуск сервера.
+                pass
 
 
 # ============================================================
@@ -875,8 +1048,17 @@ def load_config():
             if not isinstance(merged["firmware_dirs"], list):
                 merged["firmware_dirs"] = [merged["firmware_dirs"]]
             merged["firmware_dirs"] = normalize_firmware_dirs(merged["firmware_dirs"])
-            merged["target_projects"] = normalize_target_projects(merged.get("target_projects", []))
             merged["target_ingest"] = normalize_target_ingest(merged.get("target_ingest", {}))
+            # Однократный перенос старого списка карточек в отдельные JSON-файлы.
+            legacy_projects = merged.get("target_projects")
+            if legacy_projects is not None:
+                try:
+                    _migrate_legacy_target_projects(legacy_projects)
+                    merged.pop("target_projects", None)
+                    save_config(merged)
+                except Exception as e:
+                    # Не роняем загрузку конфига: старый ключ останется до следующей попытки.
+                    print(f"Error migrating target projects: {e}")
             return merged
         except Exception as e:
             print(f"Error loading config: {e}")
@@ -896,7 +1078,6 @@ def save_config(cfg):
         "firmware_dirs": normalized_dirs,
         "manifest_path": cfg.get("manifest_path", DEFAULT_CONFIG["manifest_path"]),
         "manifest": cfg.get("manifest", DEFAULT_CONFIG["manifest"]),
-        "target_projects": normalize_target_projects(cfg.get("target_projects", [])),
         "target_ingest": normalize_target_ingest(cfg.get("target_ingest", {})),
         "device_username": cfg.get("device_username", DEFAULT_CONFIG["device_username"]),
         "device_password": cfg.get("device_password", DEFAULT_CONFIG["device_password"]),
@@ -2474,9 +2655,11 @@ def scan_target_firmwares() -> list:
 
 
 def target_files_for_project(chip: str, project: str) -> list:
-    """Все версии одной карточки, новые первыми."""
+    """Все версии одной карточки, новые первыми (регистр не учитывается)."""
+    low_chip = (chip or "").strip().lower()
+    low_project = (project or "").strip().lower()
     files = [r for r in scan_target_firmwares()
-             if r["chip"] == chip and r["project"] == project]
+             if r["chip"].lower() == low_chip and r["project"].lower() == low_project]
     files.sort(key=lambda r: (version_key(r["version"]) or (0,) * 8, r["mtime"]), reverse=True)
     return files
 
@@ -2526,8 +2709,8 @@ def create_target_project(chip: str, project: str, initial_version: str = "1") -
     if not ok:
         raise ValueError(err)
     with _TARGET_LOCK:
-        projects = normalize_target_projects(config.get("target_projects", []))
-        if any(p["chip"] == chip and p["project"] == project for p in projects):
+        card_path = _target_card_path(chip, project)
+        if os.path.exists(card_path):
             raise ValueError("project already exists")
         card = {
             "chip": chip,
@@ -2535,10 +2718,7 @@ def create_target_project(chip: str, project: str, initial_version: str = "1") -
             "version": version,
             "auto_ingest": {"enabled": False, "path": ""},
         }
-        projects.append(card)
-        config["target_projects"] = projects
-        if not save_config(config):
-            raise ValueError("failed to save config")
+        _save_card(card)
     _emit_target_event("target_project_created", f"Target project {chip}/{project}", card)
     return card
 
@@ -2558,8 +2738,7 @@ def add_target_file(chip: str, project: str, source_path: str,
         raise ValueError("only .hex or .bin files are allowed")
 
     with _TARGET_LOCK:
-        projects = normalize_target_projects(config.get("target_projects", []))
-        card = next((p for p in projects if p["chip"] == chip and p["project"] == project), None)
+        card = _read_card(_target_card_path(chip, project))
         if card is None:
             raise ValueError("project not found")
 
@@ -2612,9 +2791,7 @@ def add_target_file(chip: str, project: str, source_path: str,
             raise
 
         card["version"] = version
-        config["target_projects"] = projects
-        if not save_config(config):
-            raise ValueError("failed to save config")
+        _save_card(card)
 
     _emit_target_event(
         "target_file_added",
@@ -2636,8 +2813,7 @@ def delete_target_file(chip: str, project: str, filename: str) -> bool:
     if not filename or "/" in filename or "\\" in filename or ".." in filename:
         raise ValueError("bad filename")
     with _TARGET_LOCK:
-        projects = normalize_target_projects(config.get("target_projects", []))
-        card = next((p for p in projects if p["chip"] == chip and p["project"] == project), None)
+        card = _read_card(_target_card_path(chip, project))
         if card is None:
             raise ValueError("project not found")
         prefix = f"{chip}-{project}-"
@@ -2658,21 +2834,97 @@ def delete_target_file(chip: str, project: str, filename: str) -> bool:
 def set_target_ingest(chip: str, project: str, enabled: bool, path: str) -> dict:
     """Сохранить настройки автоподхвата карточки."""
     with _TARGET_LOCK:
-        projects = normalize_target_projects(config.get("target_projects", []))
-        card = next((p for p in projects if p["chip"] == chip and p["project"] == project), None)
+        card = _read_card(_target_card_path(chip, project))
         if card is None:
             raise ValueError("project not found")
         normalized_path = os.path.abspath(path.strip()) if path and path.strip() else ""
         if enabled and not normalized_path:
             raise ValueError("path is required when auto ingest is enabled")
         card["auto_ingest"] = {"enabled": bool(enabled), "path": normalized_path}
-        config["target_projects"] = projects
-        if not save_config(config):
-            raise ValueError("failed to save config")
+        _save_card(card)
     _TARGET_INGEST_SNAPSHOT.pop((chip, project), None)
     _emit_target_event("target_ingest_changed",
                        f"Auto ingest {'enabled' if enabled else 'disabled'} {chip}/{project}", card)
     return card
+
+
+def _unique_destination(directory: str, filename: str) -> str:
+    """Свободный путь в каталоге (суффикс _2, _3, ... при совпадении)."""
+    dest = os.path.join(directory, filename)
+    if not os.path.exists(dest):
+        return dest
+    base, ext = os.path.splitext(filename)
+    index = 2
+    while os.path.exists(os.path.join(directory, f"{base}_{index}{ext}")):
+        index += 1
+    return os.path.join(directory, f"{base}_{index}{ext}")
+
+
+def delete_target_project(chip: str, project: str) -> dict:
+    """Мягко удалить карточку: карточка, лог и hosted-файлы -> deleted/."""
+    with _TARGET_LOCK:
+        card = _read_card(_target_card_path(chip, project))
+        if card is None:
+            raise ValueError("project not found")
+
+        # Собираем копии файла во всех firmware_dirs (scan_target_firmwares
+        # дедуплицирует по имени и вернул бы только первый каталог).
+        prefix = f"{chip}-{project}-"
+        source_files = []
+        for dir_path in _firmware_dir_paths():
+            if not os.path.isdir(dir_path):
+                continue
+            try:
+                names = os.listdir(dir_path)
+            except OSError:
+                continue
+            for name in names:
+                lower = name.lower()
+                if not name.startswith(prefix) or not lower.endswith((".hex", ".bin")):
+                    continue
+                path = os.path.join(dir_path, name)
+                if os.path.isfile(path):
+                    source_files.append(path)
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        folder = f"{chip}-{project}__{stamp}"
+        dest_root = os.path.join(TARGET_DELETED_DIR, folder)
+        index = 2
+        while os.path.exists(dest_root):
+            dest_root = os.path.join(TARGET_DELETED_DIR, f"{folder}_{index}")
+            index += 1
+        os.makedirs(dest_root, exist_ok=True)
+
+        card_path = _target_card_path(chip, project)
+        log_path = _target_log_path(chip, project)
+        if os.path.isfile(card_path):
+            shutil.move(card_path, os.path.join(dest_root, "card.json"))
+        if os.path.isfile(log_path):
+            shutil.move(log_path, os.path.join(dest_root, "log.json"))
+
+        moved_files = 0
+        if source_files:
+            firmware_dir = os.path.join(dest_root, "firmware")
+            os.makedirs(firmware_dir, exist_ok=True)
+            for source in source_files:
+                if not os.path.isfile(source):
+                    continue
+                shutil.move(source, _unique_destination(firmware_dir, os.path.basename(source)))
+                moved_files += 1
+
+        _TARGET_INGEST_STATUS.pop((chip, project), None)
+        _TARGET_INGEST_SNAPSHOT.pop((chip, project), None)
+
+    _emit_target_event(
+        "target_project_deleted",
+        f"Target project {chip}/{project} moved to {os.path.basename(dest_root)}",
+        card)
+    return {
+        "chip": chip,
+        "project": project,
+        "folder": os.path.abspath(dest_root),
+        "files": moved_files,
+    }
 
 
 _TARGET_INGEST_STATUS = {}
@@ -3193,6 +3445,7 @@ def api_target_firmwares():
             "files": files,
             "latest": files[0] if files else None,
             "ingest_status": _TARGET_INGEST_STATUS.get(key, {}),
+            **_target_log_summary(card["chip"], card["project"]),
         })
     return jsonify({
         "success": True,
@@ -3235,8 +3488,11 @@ def api_target_firmwares_upload():
         ext = os.path.splitext(upload.filename)[1].lstrip(".").lower()
         if ext not in ("hex", "bin"):
             return jsonify({"success": False, "error": "only .hex or .bin allowed"}), 400
-        if find_target_project(chip, project) is None:
+        card = find_target_project(chip, project)
+        if card is None:
             return jsonify({"success": False, "error": "project not found"}), 404
+        chip = card["chip"]
+        project = card["project"]
 
         import tempfile
         tmp_fd, tmp_path = tempfile.mkstemp(prefix="upload_target_", suffix=f".{ext}")
@@ -3264,9 +3520,15 @@ def api_target_firmwares_delete():
     """Удалить версию из карточки."""
     try:
         data = request.get_json(force=True, silent=True) or {}
-        delete_target_file(
+        card = find_target_project(
             (data.get("chip") or "").strip(),
             (data.get("project") or "").strip(),
+        )
+        if card is None:
+            raise ValueError("project not found")
+        delete_target_file(
+            card["chip"],
+            card["project"],
             (data.get("filename") or "").strip(),
         )
         return jsonify({"success": True})
@@ -3281,9 +3543,15 @@ def api_target_firmwares_ingest():
     """Сохранить настройки автоподхвата карточки."""
     try:
         data = request.get_json(force=True, silent=True) or {}
-        card = set_target_ingest(
+        card = find_target_project(
             (data.get("chip") or "").strip(),
             (data.get("project") or "").strip(),
+        )
+        if card is None:
+            raise ValueError("project not found")
+        card = set_target_ingest(
+            card["chip"],
+            card["project"],
             bool(data.get("enabled")),
             data.get("path", ""),
         )
@@ -3292,6 +3560,123 @@ def api_target_firmwares_ingest():
         return jsonify({"success": False, "error": str(e)}), 400
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/target-firmwares/report', methods=['POST'])
+def api_target_firmwares_report():
+    """Отчёт устройства о скачивании или результате прошивки."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        event_type = str(data.get("event") or "").strip().lower()
+        if event_type not in ("downloaded", "flashed"):
+            raise ValueError("event must be downloaded or flashed")
+        chip = (data.get("chip") or "").strip()
+        project = (data.get("project") or "").strip()
+        card = find_target_project(chip, project)
+        if card is None:
+            return jsonify({"success": False, "error": "project not found"}), 404
+        # Дальше используем написание карточки: устройство может слать chip/project
+        # в другом регистре, а имя файла и лог привязаны к карточке.
+        chip = card["chip"]
+        project = card["project"]
+
+        filename = str(data.get("filename") or "").strip()
+        prefix = f"{chip}-{project}-"
+        if (not filename or os.path.basename(filename) != filename
+                or not filename.startswith(prefix)
+                or not filename.lower().endswith((".hex", ".bin"))):
+            raise ValueError("filename does not belong to project")
+
+        version = str(data.get("version") or "").strip()
+        if parse_version(version) is None:
+            # Клиент может не прислать version (например, при отчёте об ошибке
+            # прошивки) — берём её из проверенного имени файла.
+            rest = filename[len(prefix):]
+            dot = rest.rfind(".")
+            if dot > 0:
+                rest = rest[:dot]
+            version = rest
+        if parse_version(version) is None:
+            raise ValueError("invalid version")
+
+        mac = str(data.get("mac") or "").strip()
+        dev = device_storage.get_device_by_mac(mac) if mac else None
+        if dev is None:
+            dev = device_storage.find_device_for_update(request.remote_addr or "")
+        device_name = (dev.deviceName if dev else str(data.get("deviceName") or "")).strip()
+        device_serial = (dev.deviceSerial if dev else str(data.get("deviceSerial") or "")).strip()
+        ip = (dev.ip if dev else "") or (request.remote_addr or "")
+
+        ok = True if event_type == "downloaded" else bool(data.get("ok"))
+        error = str(data.get("error") or "").strip()[:300]
+        event = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event": event_type,
+            "ok": ok,
+            "mac": mac,
+            "deviceName": device_name,
+            "deviceSerial": device_serial,
+            "ip": ip,
+            "chip": chip,
+            "project": project,
+            "version": version,
+            "filename": filename,
+            "error": "" if ok else error,
+        }
+        log = _append_target_event(chip, project, event)
+        result_text = "downloaded" if event_type == "downloaded" else ("flashed OK" if ok else "flash FAILED")
+        who = device_name or mac or ip or "unknown device"
+        _emit_target_event(f"target_{event_type}",
+                           f"{filename} {result_text} ({who})", card, filename)
+        return jsonify({
+            "success": True,
+            "event": event,
+            "event_count": len(log["events"]),
+        })
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/target-firmwares/delete-card', methods=['POST'])
+def api_target_firmwares_delete_card():
+    """Мягко удалить карточку: всё перемещается в deleted/."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        card = find_target_project(
+            (data.get("chip") or "").strip(),
+            (data.get("project") or "").strip(),
+        )
+        if card is None:
+            raise ValueError("project not found")
+        result = delete_target_project(card["chip"], card["project"])
+        return jsonify({"success": True, **result})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/target-firmwares/log/<chip>/<project>', methods=['GET'])
+def target_firmwares_log(chip, project):
+    """Полный лог карточки в виде JSON-файла."""
+    chip = (chip or "").strip()
+    project = (project or "").strip()
+    card = find_target_project(chip, project)
+    if card is None:
+        return jsonify({"success": False, "error": "project not found"}), 404
+    chip = card["chip"]
+    project = card["project"]
+    path = _target_log_path(chip, project)
+    if not os.path.isfile(path):
+        return jsonify({"success": False, "error": "log not found"}), 404
+    return send_file(
+        path,
+        mimetype='application/json',
+        as_attachment=False,
+        download_name=f"{chip}-{project}.log.json"
+    )
 
 
 @app.route('/prog-manifest.json', methods=['GET'])
@@ -3309,6 +3694,13 @@ def prog_manifest():
         dev = device_storage.find_device_for_update(request.remote_addr or "")
     if dev is None or not bool(dev.allowTargetProgUpdate):
         return jsonify({"has_file": False})
+
+    # Карточка ищется без учёта регистра; имя файла берётся в её написании.
+    card = find_target_project(chip, project)
+    if card is None:
+        return jsonify({"has_file": False})
+    chip = card["chip"]
+    project = card["project"]
 
     latest = latest_target_firmware(chip, project)
     if latest is None:
