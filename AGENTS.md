@@ -120,6 +120,9 @@ python app.py
 только файлы из `backup.include_patterns` через `/fs/download`:
 
 - `config_*.json`, `secret.json`, `macros/*.lua`, `avrisp.json`;
+  на ESP32 (прошивки с защищённым хранилищем `IDS2`) `/secret.json` отсутствует —
+  логин/пароль, `secq`/`seca` и Wi-Fi слот 0 в снимок не попадают (они в разделе `sysid`
+  и переживают обновление FS/прошивки). ESP8266 по-прежнему сохраняет auth в `secret.json`;
 - исключаются `_version_fs.json`, `*_cfg.json`, HTML/JS/CSS/шрифты/картинки;
 - SHA-256 считается на сервере; на ESP нет архивации/хеширования.
 
