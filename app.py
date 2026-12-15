@@ -2931,7 +2931,7 @@ _TARGET_INGEST_STATUS = {}
 
 
 def _target_ingest_candidate(path: str) -> Optional[str]:
-    """Самый свежий .hex/.bin в папке (по mtime, затем имени)."""
+    """Самый свежий .hex/.bin в папке (по mtime, затем .bin, затем имени)."""
     if not os.path.isdir(path):
         return None
     candidates = []
@@ -2951,7 +2951,14 @@ def _target_ingest_candidate(path: str) -> Optional[str]:
         return None
     if not candidates:
         return None
-    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    # При равном mtime предпочитаем .bin: RP2040 (submodule_rpico) принимает только его,
+    # а ISP/SWD поддерживают оба формата.
+    def _sort_key(item):
+        mtime, name, _full, _size = item
+        ext_rank = 0 if os.path.splitext(name)[1].lower() == ".bin" else 1
+        return (mtime, -ext_rank, name)
+
+    candidates.sort(key=_sort_key, reverse=True)
     return candidates[0][2]
 
 

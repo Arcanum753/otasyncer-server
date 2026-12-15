@@ -180,6 +180,24 @@ def test_target_ingest_candidate_and_md5_skip(target_env):
     assert latest["md5"] == app.calculate_md5(new)
 
 
+def test_target_ingest_candidate_prefers_bin_on_equal_mtime(target_env):
+    """При равном mtime выбирается .bin (RP2040 принимает только его)."""
+    hex_path = os.path.join(target_env, "pair.hex")
+    bin_path = os.path.join(target_env, "pair.bin")
+    _write_hex(hex_path, ":00000001FF\n")
+    with open(bin_path, "wb") as f:
+        f.write(b"\x01\x02\x03\x04")
+
+    stamp = 1000
+    os.utime(hex_path, (stamp, stamp))
+    os.utime(bin_path, (stamp, stamp))
+    assert app._target_ingest_candidate(target_env) == bin_path
+
+    # Более свежий .hex по-прежнему важнее старого .bin.
+    os.utime(hex_path, (stamp + 10, stamp + 10))
+    assert app._target_ingest_candidate(target_env) == hex_path
+
+
 def test_cleanup_preserves_target_policy(target_env):
     from datetime import datetime, timedelta, timezone
     mac = "58:2A:BD:00:00:02"
