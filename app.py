@@ -119,6 +119,7 @@ DEFAULT_DISPLAY_FORMAT = {
         {"field": "uptime",      "label": "Uptime",       "width": 120,  "visible": True},
         {"field": "rstreason",   "label": "Reset Reason", "width": 130,  "visible": True},
         {"field": "lastSeen",    "label": "Last Seen",    "width": 160,  "visible": True},
+        {"field": "lastTargetProg", "label": "Target Prog", "width": 180, "visible": True},
         {"field": "deviceSerial","label": "Serial",       "width": 100,  "visible": False},
         {"field": "buildtime",   "label": "Build Time",   "width": 140,  "visible": False},
         {"field": "gitbranch",   "label": "Git Branch",   "width": 100,  "visible": False},
@@ -333,6 +334,8 @@ class DeviceInfo:
     allowFsUpdate: bool = False
     allowFwUpdate: bool = False
     allowTargetProgUpdate: bool = False
+    # Последнее событие целевой прошивки (downloaded/flashed), привязанное к устройству
+    lastTargetProg: dict = field(default_factory=dict)
 
     @staticmethod
     def from_json(data: dict) -> 'DeviceInfo':
@@ -461,6 +464,10 @@ class DeviceStorage:
             for d in devices_list:
                 mac = d.get("mac", "")
                 if mac:
+                    # Старые записи могут не содержать lastTargetProg, а битое значение
+                    # (не dict) не должно ломать загрузку всей базы устройств.
+                    if not isinstance(d.get("lastTargetProg", {}), dict):
+                        d["lastTargetProg"] = {}
                     dev = DeviceInfo(**d)
                     self._devices[mac] = dev
         except Exception as e:
@@ -554,6 +561,29 @@ class DeviceStorage:
                 dev.allowFsUpdate = bool(fs)
             if target is not None:
                 dev.allowTargetProgUpdate = bool(target)
+            self._save()
+            return dev
+
+    def set_last_target_prog(self, mac: Optional[str] = None, ip: Optional[str] = None,
+                             data: Optional[dict] = None) -> Optional[DeviceInfo]:
+        """
+        Сохранить последнее событие целевой прошивки у устройства.
+        Поиск: сначала по MAC, затем по IP. Возвращает устройство или None.
+        """
+        if not isinstance(data, dict):
+            return None
+        with self._lock:
+            dev = None
+            if mac:
+                dev = self._devices.get(mac)
+            if dev is None and ip:
+                candidates = [d for d in self._devices.values() if d.ip == ip]
+                if candidates:
+                    candidates.sort(key=lambda d: (bool(d.isOnline), d.lastSeen), reverse=True)
+                    dev = candidates[0]
+            if dev is None:
+                return None
+            dev.lastTargetProg = dict(data)
             self._save()
             return dev
 
@@ -797,6 +827,7 @@ def _normalize_target_project(item) -> Optional[dict]:
         "chip": chip,
         "project": project,
         "version": version,
+        "paused": bool(item.get("paused", False)),
         "auto_ingest": {
             "enabled": bool(auto.get("enabled", False)),
             "path": str(auto.get("path", "") or ""),
@@ -994,7 +1025,38 @@ def _append_target_event(chip: str, project: str, event: dict) -> dict:
         return log
 
 
-def _target_log_summary(chip: str, project: str) -> dict:
+def _target_latest_devices(events: list, latest: Optional[dict]) -> list:
+    """Устройства, взаимодействовавшие с самой свежей версией карточки."""
+    if not latest:
+        return []
+    latest_version = str(latest.get("version") or "")
+    latest_filename = str(latest.get("filename") or "")
+    by_device = {}
+    for event in events:
+        event_version = str(event.get("version") or "")
+        if event_version != latest_version:
+            # Fallback для событий без version: сверяем имя файла.
+            if not (latest_filename and event.get("filename") == latest_filename):
+                continue
+        key = event.get("mac") or event.get("ip") or "unknown"
+        # События в логе хронологические: последнее перезаписывает предыдущее.
+        by_device[key] = {
+            "deviceName": event.get("deviceName", ""),
+            "mac": event.get("mac", ""),
+            "ip": event.get("ip", ""),
+            "event": event.get("event", ""),
+            "ok": bool(event.get("ok", False)),
+            "error": event.get("error", ""),
+            "version": event.get("version", ""),
+            "filename": event.get("filename", ""),
+            "timestamp": event.get("timestamp", ""),
+        }
+    result = list(by_device.values())
+    result.sort(key=lambda e: e.get("timestamp") or "", reverse=True)
+    return result
+
+
+def _target_log_summary(chip: str, project: str, latest: Optional[dict] = None) -> dict:
     """Последние события и сводка по логу для API карточек."""
     events = _read_target_log(chip, project)["events"]
     last_download = next((e for e in reversed(events) if e.get("event") == "downloaded"), None)
@@ -1004,6 +1066,7 @@ def _target_log_summary(chip: str, project: str) -> dict:
         "event_count": len(events),
         "last_download": last_download,
         "last_flash": last_flash,
+        "latest_devices": _target_latest_devices(events, latest),
         "log_url": f"/target-firmwares/log/{quote(chip)}/{quote(project)}",
     }
 
@@ -1099,14 +1162,26 @@ def save_config(cfg):
 
 def load_display_format():
     """Загрузить настройки отображения колонок."""
+    fmt = None
     if os.path.exists(DISPLAY_FORMAT_FILE):
         try:
             with open(DISPLAY_FORMAT_FILE, 'r') as f:
-                return json.load(f)
+                fmt = json.load(f)
         except Exception as e:
             print(f"Error loading display format: {e}")
-            return DEFAULT_DISPLAY_FORMAT.copy()
-    return DEFAULT_DISPLAY_FORMAT.copy()
+    if not isinstance(fmt, dict):
+        fmt = copy.deepcopy(DEFAULT_DISPLAY_FORMAT)
+    columns = fmt.get("columns")
+    if not isinstance(columns, list):
+        columns = []
+        fmt["columns"] = columns
+    # Новые колонки из DEFAULT_DISPLAY_FORMAT появляются в интерфейсе сразу,
+    # даже если display_format.json был сохранён старой версией сервера.
+    existing = {col.get("field") for col in columns if isinstance(col, dict)}
+    for col in DEFAULT_DISPLAY_FORMAT["columns"]:
+        if col.get("field") not in existing:
+            columns.append(copy.deepcopy(col))
+    return fmt
 
 
 def save_display_format(fmt):
@@ -2716,6 +2791,7 @@ def create_target_project(chip: str, project: str, initial_version: str = "1") -
             "chip": chip,
             "project": project,
             "version": version,
+            "paused": False,
             "auto_ingest": {"enabled": False, "path": ""},
         }
         _save_card(card)
@@ -2848,6 +2924,19 @@ def set_target_ingest(chip: str, project: str, enabled: bool, path: str) -> dict
     return card
 
 
+def set_target_paused(chip: str, project: str, paused: bool) -> dict:
+    """Поставить/снять карточку на паузу (раздача и автоподхват замораживаются)."""
+    with _TARGET_LOCK:
+        card = _read_card(_target_card_path(chip, project))
+        if card is None:
+            raise ValueError("project not found")
+        card["paused"] = bool(paused)
+        _save_card(card)
+    _emit_target_event("target_paused" if paused else "target_resumed",
+                       f"Target project {chip}/{project} {'paused' if paused else 'resumed'}", card)
+    return card
+
+
 def _unique_destination(directory: str, filename: str) -> str:
     """Свободный путь в каталоге (суффикс _2, _3, ... при совпадении)."""
     dest = os.path.join(directory, filename)
@@ -2974,6 +3063,11 @@ def target_ingest_once():
             "error": "",
             "stable": False,
         }
+        if card.get("paused"):
+            _TARGET_INGEST_SNAPSHOT.pop(key, None)
+            status["error"] = "paused"
+            _TARGET_INGEST_STATUS[key] = status
+            continue
         if not auto.get("enabled") or not path:
             _TARGET_INGEST_SNAPSHOT.pop(key, None)
             _TARGET_INGEST_STATUS[key] = status
@@ -3446,13 +3540,14 @@ def api_target_firmwares():
     cards = []
     for card in get_target_projects():
         files = target_files_for_project(card["chip"], card["project"])
+        latest = files[0] if files else None
         key = (card["chip"], card["project"])
         cards.append({
             **card,
             "files": files,
-            "latest": files[0] if files else None,
+            "latest": latest,
             "ingest_status": _TARGET_INGEST_STATUS.get(key, {}),
-            **_target_log_summary(card["chip"], card["project"]),
+            **_target_log_summary(card["chip"], card["project"], latest),
         })
     return jsonify({
         "success": True,
@@ -3569,6 +3664,29 @@ def api_target_firmwares_ingest():
         return jsonify({"success": False, "error": str(e)}), 500
 
 
+@app.route('/api/target-firmwares/pause', methods=['POST'])
+def api_target_firmwares_pause():
+    """Поставить/снять карточку проекта на паузу."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        card = find_target_project(
+            (data.get("chip") or "").strip(),
+            (data.get("project") or "").strip(),
+        )
+        if card is None:
+            raise ValueError("project not found")
+        card = set_target_paused(
+            card["chip"],
+            card["project"],
+            bool(data.get("paused")),
+        )
+        return jsonify({"success": True, "card": card})
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
 @app.route('/api/target-firmwares/report', methods=['POST'])
 def api_target_firmwares_report():
     """Отчёт устройства о скачивании или результате прошивки."""
@@ -3631,6 +3749,22 @@ def api_target_firmwares_report():
             "error": "" if ok else error,
         }
         log = _append_target_event(chip, project, event)
+        # Сохраняем последнее событие целевой прошивки в карточке устройства
+        # (только для уже известных устройств; новые записи из отчётов не создаём).
+        device_storage.set_last_target_prog(
+            mac=mac or None,
+            ip=(dev.ip if dev else "") or (request.remote_addr or ""),
+            data={
+                "event": event_type,
+                "chip": chip,
+                "project": project,
+                "version": version,
+                "filename": filename,
+                "ok": ok,
+                "error": "" if ok else error,
+                "timestamp": event["timestamp"],
+            },
+        )
         result_text = "downloaded" if event_type == "downloaded" else ("flashed OK" if ok else "flash FAILED")
         who = device_name or mac or ip or "unknown device"
         _emit_target_event(f"target_{event_type}",
@@ -3705,6 +3839,8 @@ def prog_manifest():
     # Карточка ищется без учёта регистра; имя файла берётся в её написании.
     card = find_target_project(chip, project)
     if card is None:
+        return jsonify({"has_file": False})
+    if card.get("paused"):
         return jsonify({"has_file": False})
     chip = card["chip"]
     project = card["project"]

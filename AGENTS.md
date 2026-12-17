@@ -82,9 +82,16 @@ python app.py
 ## Хостинг целевых прошивок
 
 Карточки проектов хранятся **по одной на файл** в `target_projects/`:
-`<chip>-<project>.json` (поля `chip`, `project`, `version`, `auto_ingest{enabled,path}`).
+`<chip>-<project>.json` (поля `chip`, `project`, `version`, `paused`,
+`auto_ingest{enabled,path}`).
 Рядом лежит лог `<chip>-<project>.log.json` с последними событиями устройства
 (`downloaded`, `flashed` с `ok`/`error`), ограничение — 200 событий на карточку.
+Пауза карточки (`POST /api/target-firmwares/pause` с `{"chip","project","paused"}`)
+замораживает раздачу (`/prog-manifest.json` → `{"has_file": false}`) и автоподхват
+(`target_ingest_once` пропускает карточку со статусом `error: "paused"`); ручная
+загрузка/удаление файлов остаются доступными. В API карточек (`GET /api/target-firmwares`)
+для каждой карточки отдаётся `latest_devices` — последнее событие каждого устройства
+(группировка по `mac`, иначе `ip`) для самой свежей версии файла.
 `config.json:target_projects` больше не используется; при первом запуске старый список
 однократно переносится в файлы и удаляется из `config.json`.
 
@@ -102,7 +109,11 @@ python app.py
 (`event=downloaded|flashed`, `mac`, `chip`, `project`, `version`, `filename`, `ok`, `error`).
 `module_progclient` отправляет `downloaded` после успешной загрузки и проверки MD5,
 `flashed` — после `prog_status=ok` или ошибки прошивки. Полный лог отдаётся по
-`GET /target-firmwares/log/<chip>/<project>`.
+`GET /target-firmwares/log/<chip>/<project>`. При приёме отчёта сервер обновляет у
+найденного устройства (по MAC/IP) поле `lastTargetProg` (`event`, `chip`, `project`,
+`version`, `filename`, `ok`, `error`, `timestamp`) в `devices_db.json`; в таблице
+`/devices` оно отображается колонкой `Target Prog` (`lastTargetProg`, подмешивается в
+`display_format.json` в памяти при загрузке, если её там нет).
 
 Автоподхват (`target_ingest`) — daemon-поток: для включённых карточек берёт самый свежий
 `.hex/.bin` из папки, ждёт стабильности `(size, mtime)` между двумя проверками и возраст
@@ -185,6 +196,8 @@ FS-обновление с сохранением настроек: `POST /api/d
 - `GET /target-firmwares` + `/api/target-firmwares/*` — карточки `(chip, project)`,
   загрузка `.hex/.bin`, версии, автоподхват и лог устройства
 - `POST /api/target-firmwares/report` — событие `downloaded`/`flashed` от `module_progclient`
+  (обновляет `lastTargetProg` устройства)
+- `POST /api/target-firmwares/pause` — пауза/возобновление карточки (`{"chip","project","paused"}`)
 - `POST /api/target-firmwares/delete-card` — мягко переместить карточку и файлы в `deleted/`
 - `GET /target-firmwares/log/<chip>/<project>` — полный JSON-лог карточки
 - `GET/POST /api/devices`, `GET /api/device/<mac>`, `POST /api/device/<mac>/update-policy`

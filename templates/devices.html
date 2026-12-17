@@ -125,6 +125,21 @@
     let devicesReloadTimer = null;
     const DEVICES_RELOAD_DELAY_MS = 400;
 
+    // Состояние сортировки: живёт в памяти страницы и в localStorage,
+    // чтобы переживать фоновые обновления таблицы и перезагрузку вкладки.
+    let sortField = null;
+    let sortDirection = 'asc';
+    let lastDevices = [];
+    let devicesLoadFailed = false;
+    const SORT_STORAGE_KEY = 'otaDevicesSort';
+    const POLICY_SORT_FIELDS = new Set(['allowFsUpdate', 'allowFwUpdate', 'allowTargetProgUpdate']);
+    // Поля с естественной числовой сортировкой (localeCompare numeric)
+    const NATURAL_SORT_FIELDS = new Set([
+        'udpPortTx', 'udpPortRx', 'udpTimeOut', 'espVer', 'webVer', 'uptime'
+    ]);
+    // Поля с сортировкой по дате/времени
+    const DATE_SORT_FIELDS = new Set(['lastSeen', 'firstSeen', 'buildtime']);
+
     const COL_LABELS = {};
     {% for col in display_format.columns %}
     COL_LABELS['{{ col.field }}'] = '{{ col.label }}';
@@ -141,12 +156,15 @@
         fetch('/api/devices?minutes=' + minutes)
         .then(r => r.json())
         .then(data => {
-            renderDevices(data.devices);
+            lastDevices = Array.isArray(data.devices) ? data.devices : [];
+            devicesLoadFailed = false;
+            renderDevices(lastDevices);
             document.getElementById('total-count').textContent = data.total;
             document.getElementById('online-count').textContent = data.online;
             document.getElementById('offline-count').textContent = data.total - data.online;
         })
         .catch(err => {
+            devicesLoadFailed = true;
             renderDevicesError(err);
         })
         .finally(() => {
@@ -169,6 +187,182 @@
         }, wait);
     }
 
+    // ---- Сортировка таблицы ----
+    function getSortableFields() {
+        const fields = new Set(POLICY_SORT_FIELDS);
+        Object.keys(COL_LABELS).forEach(field => fields.add(field));
+        // firstSeen может отсутствовать в display_format, но сортировка по нему поддерживается
+        fields.add('firstSeen');
+        return fields;
+    }
+
+    function loadSortState() {
+        try {
+            const raw = window.localStorage.getItem(SORT_STORAGE_KEY);
+            if (!raw) return;
+            const saved = JSON.parse(raw);
+            if (!saved || typeof saved.field !== 'string') return;
+            if (saved.direction !== 'asc' && saved.direction !== 'desc') return;
+            if (!getSortableFields().has(saved.field)) return;
+            sortField = saved.field;
+            sortDirection = saved.direction;
+        } catch (err) {
+            // Повреждённое/недоступное хранилище — сортировка остаётся выключенной
+            sortField = null;
+            sortDirection = 'asc';
+        }
+    }
+
+    function saveSortState() {
+        if (!sortField) return;
+        try {
+            window.localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify({
+                field: sortField,
+                direction: sortDirection
+            }));
+        } catch (err) {
+            // localStorage может быть недоступен (приватный режим и т.п.)
+        }
+    }
+
+    function isEmptySortValue(value) {
+        if (value === null || value === undefined) return true;
+        if (typeof value === 'string' && value.trim() === '') return true;
+        return false;
+    }
+
+    function compareSortStrings(a, b, numeric) {
+        return String(a).trim().localeCompare(String(b).trim(), undefined, {
+            numeric: !!numeric,
+            sensitivity: 'base'
+        });
+    }
+
+    function parseSortDate(value) {
+        if (typeof value !== 'string') return null;
+        const text = value.trim();
+        if (!text) return null;
+        // buildtime приходит как "YYYY-MM-DD HH:MM:SS" — приводим к ISO-подобному виду
+        const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(text)
+            ? text.replace(/\s+/, 'T')
+            : text;
+        const timestamp = Date.parse(normalized);
+        return isNaN(timestamp) ? null : timestamp;
+    }
+
+    function parseIpv4Octets(value) {
+        if (typeof value !== 'string') return null;
+        const text = value.trim();
+        if (!text) return null;
+        const parts = text.split('.');
+        if (parts.length !== 4) return null;
+        const octets = [];
+        for (let i = 0; i < parts.length; i++) {
+            if (!/^\d{1,3}$/.test(parts[i])) return null;
+            const octet = Number(parts[i]);
+            if (octet < 0 || octet > 255) return null;
+            octets.push(octet);
+        }
+        return octets;
+    }
+
+    function compareDevices(a, b) {
+        if (!sortField) return 0;
+
+        let primary = 0;
+        let aEmpty = false;
+        let bEmpty = false;
+
+        if (sortField === 'status') {
+            // При asc онлайн (0) идёт раньше офлайн (1)
+            primary = (a.isOnline ? 0 : 1) - (b.isOnline ? 0 : 1);
+        } else if (POLICY_SORT_FIELDS.has(sortField)) {
+            // Булевы чекбоксы политик: false раньше true при asc
+            primary = (a[sortField] ? 1 : 0) - (b[sortField] ? 1 : 0);
+        } else if (sortField === 'ip') {
+            const aIp = parseIpv4Octets(a.ip);
+            const bIp = parseIpv4Octets(b.ip);
+            aEmpty = aIp === null;
+            bEmpty = bIp === null;
+            if (!aEmpty && !bEmpty) {
+                for (let i = 0; i < 4; i++) {
+                    if (aIp[i] !== bIp[i]) {
+                        primary = aIp[i] - bIp[i];
+                        break;
+                    }
+                }
+            }
+        } else if (DATE_SORT_FIELDS.has(sortField)) {
+            const aTs = parseSortDate(a[sortField]);
+            const bTs = parseSortDate(b[sortField]);
+            aEmpty = aTs === null;
+            bEmpty = bTs === null;
+            if (!aEmpty && !bEmpty) primary = aTs - bTs;
+        } else if (sortField === 'lastTargetProg') {
+            const aTs = parseSortDate(a.lastTargetProg && a.lastTargetProg.timestamp);
+            const bTs = parseSortDate(b.lastTargetProg && b.lastTargetProg.timestamp);
+            aEmpty = aTs === null;
+            bEmpty = bTs === null;
+            if (!aEmpty && !bEmpty) primary = aTs - bTs;
+        } else if (NATURAL_SORT_FIELDS.has(sortField)) {
+            const aVal = a[sortField];
+            const bVal = b[sortField];
+            aEmpty = isEmptySortValue(aVal);
+            bEmpty = isEmptySortValue(bVal);
+            if (!aEmpty && !bEmpty) primary = compareSortStrings(aVal, bVal, true);
+        } else {
+            const aVal = a[sortField];
+            const bVal = b[sortField];
+            aEmpty = isEmptySortValue(aVal);
+            bEmpty = isEmptySortValue(bVal);
+            if (!aEmpty && !bEmpty) primary = compareSortStrings(aVal, bVal, false);
+        }
+
+        // Пустые/невалидные значения всегда в конце независимо от направления
+        if (aEmpty !== bEmpty) return aEmpty ? 1 : -1;
+        if (primary !== 0) return sortDirection === 'desc' ? -primary : primary;
+
+        // Вторичная сортировка при равенстве: deviceName, затем mac (всегда по возрастанию)
+        const byName = compareSortStrings(a.deviceName || '', b.deviceName || '', false);
+        if (byName !== 0) return byName;
+        return compareSortStrings(a.mac || '', b.mac || '', false);
+    }
+
+    function buildSortableTh(label, field, className, title) {
+        const isActive = sortField === field;
+        const arrow = isActive ? (sortDirection === 'asc' ? '▲' : '▼') : '';
+        let attrs = ' data-sort="' + field + '" class="sortable' + (className ? ' ' + className : '') + '"';
+        if (title) attrs += ' title="' + title + '"';
+        if (isActive) {
+            attrs += ' aria-sort="' + (sortDirection === 'asc' ? 'ascending' : 'descending') + '"';
+        }
+        return '<th' + attrs + '>' + label
+             + (arrow ? ' <span class="sort-arrow">' + arrow + '</span>' : '')
+             + '</th>';
+    }
+
+    function handleSortClick(event) {
+        const th = event.target.closest('th[data-sort]');
+        if (!th) return;
+        const field = th.dataset.sort;
+        if (!field) return;
+
+        if (sortField === field) {
+            sortDirection = sortDirection === 'asc' ? 'desc' : 'asc';
+        } else {
+            sortField = field;
+            sortDirection = 'asc';
+        }
+        saveSortState();
+
+        if (!devicesLoadFailed && lastDevices.length > 0) {
+            renderDevices(lastDevices);
+        } else {
+            renderHeader(getVisibleFields());
+            updateSelectAllState();
+        }
+    }
+
     // ---- Visible Columns / Table Header ----
     function getVisibleFields() {
         const fields = [];
@@ -182,16 +376,19 @@
         const thead = document.getElementById('devices-thead');
         if (!thead) return;
 
-        const columnsSignature = visibleFields.join('|');
+        const columnsSignature = visibleFields.join('|') + '|' + (sortField || '') + '|' + sortDirection;
         if (columnsSignature === lastColumnsSignature) return;
 
         let html = '<tr>';
         html += '<th class="select-col"><input type="checkbox" id="select-all" title="Select all visible"></th>';
-        html += '<th class="device-policy-col" title="Разрешить автообновление файловой системы">Обновление ФС</th>';
-        html += '<th class="device-policy-col" title="Разрешить автообновление прошивки">Обновление прошивки</th>';
-        html += '<th class="device-policy-col" title="Разрешить автообновление прошивки целевого МК">Обновление целевого МК</th>';
+        html += buildSortableTh('Обновление ФС', 'allowFsUpdate', 'device-policy-col',
+            'Разрешить автообновление файловой системы');
+        html += buildSortableTh('Обновление прошивки', 'allowFwUpdate', 'device-policy-col',
+            'Разрешить автообновление прошивки');
+        html += buildSortableTh('Обновление целевого МК', 'allowTargetProgUpdate', 'device-policy-col',
+            'Разрешить автообновление прошивки целевого МК');
         visibleFields.forEach(field => {
-            html += '<th>' + (COL_LABELS[field] || field) + '</th>';
+            html += buildSortableTh(COL_LABELS[field] || field, field, '', '');
         });
         html += '</tr>';
 
@@ -208,17 +405,22 @@
         const visibleFields = getVisibleFields();
         renderHeader(visibleFields);
 
+        const sourceDevices = Array.isArray(devices) ? devices : [];
+        const sortedDevices = sortField
+            ? sourceDevices.slice().sort(compareDevices)
+            : sourceDevices.slice();
+
         const columnsCount = 4 + visibleFields.length;
         const scrollLeft = wrapper.scrollLeft;
         const scrollTop = wrapper.scrollTop;
 
         let html = '';
-        if (devices.length === 0) {
+        if (sortedDevices.length === 0) {
             html = '<tr><td class="devices-empty-cell" colspan="' + columnsCount + '">'
                  + 'No devices found. Wait for UDP broadcasts or click "Probe Devices".'
                  + '</td></tr>';
         } else {
-            devices.forEach(dev => {
+            sortedDevices.forEach(dev => {
                 const checked = selectedMacs.has(dev.mac);
                 html += '<tr' + (checked ? ' class="selected-row"' : '') + '>';
                 html += '<td class="select-col"><input type="checkbox" class="row-select" data-mac="' +
@@ -248,6 +450,8 @@
                         value = formatTime(dev.lastSeen);
                     } else if (field === 'ip' && dev.ip) {
                         value = '<a href="http://' + dev.ip + '" target="_blank" rel="noopener noreferrer">' + dev.ip + '</a>';
+                    } else if (field === 'lastTargetProg') {
+                        value = renderLastTargetProg(dev.lastTargetProg);
                     } else {
                         value = dev[field] || '';
                     }
@@ -281,6 +485,38 @@
         tbody.innerHTML = '<tr><td class="devices-empty-cell devices-error-cell" colspan="' + columnsCount + '">'
                         + 'Error loading devices: ' + escapeHtml(message) + '</td></tr>';
         if (wrapper) wrapper.scrollLeft = scrollLeft;
+    }
+
+    // ---- Last Target Program ----
+    function formatLocalTime(isoStr) {
+        if (!isoStr) return '';
+        const d = new Date(isoStr);
+        return isNaN(d.getTime()) ? String(isoStr) : d.toLocaleString();
+    }
+
+    function renderLastTargetProg(tp) {
+        if (!tp || typeof tp !== 'object' || !tp.event) return '—';
+        const chip = escapeHtml(tp.chip || '?');
+        const project = escapeHtml(tp.project || '?');
+        const version = escapeHtml(tp.version || '?');
+        const label = chip + '/' + project + ' v' + version;
+        let badge = '';
+        if (tp.event === 'downloaded') {
+            badge = '<span class="tp-badge tp-downloaded">Downloaded</span>';
+        } else if (tp.event === 'flashed') {
+            if (tp.ok) {
+                badge = '<span class="tp-badge tp-ok">OK</span>';
+            } else {
+                const errText = tp.error ? String(tp.error) : 'Flash failed';
+                badge = '<span class="tp-badge tp-error" title="' + escapeHtml(errText) + '">Error</span>';
+            }
+        } else {
+            badge = '<span class="tp-badge">' + escapeHtml(tp.event) + '</span>';
+        }
+        const time = tp.timestamp
+            ? ' <span class="tp-time">' + escapeHtml(formatLocalTime(tp.timestamp)) + '</span>'
+            : '';
+        return '<span class="tp-cell">' + label + ' ' + badge + time + '</span>';
     }
 
     // ---- Format Time ----
@@ -668,6 +904,10 @@
                 if (eventData.type === 'devices_cleared') {
                     scheduleDevicesReload();
                 }
+                // Отчёты target-прошивок обновляют lastTargetProg устройства
+                if (eventData.type === 'target_downloaded' || eventData.type === 'target_flashed') {
+                    scheduleDevicesReload();
+                }
             } catch(err) {
                 console.error('SSE parse error:', err);
             }
@@ -729,10 +969,10 @@
     }
 
     function escapeHtml(text) {
-        if (!text) return '';
-        const div = document.createElement('div');
-        div.textContent = text;
-        return div.innerHTML;
+        if (text === null || text === undefined) return '';
+        return String(text)
+            .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
     // ---- Toggle Columns Visibility ----
@@ -748,6 +988,9 @@
 
     // ---- Init ----
     document.addEventListener('DOMContentLoaded', function() {
+        loadSortState();
+        const thead = document.getElementById('devices-thead');
+        if (thead) thead.addEventListener('click', handleSortClick);
         document.getElementById('devices-container')
             .addEventListener('change', handleSelectionChange);
         loadDevices();

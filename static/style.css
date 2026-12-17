@@ -519,6 +519,19 @@ iframe {
     padding: 4px 6px;
     white-space: nowrap;
 }
+/* Сортируемые заголовки таблицы устройств */
+.device-table th.sortable {
+    cursor: pointer;
+    user-select: none;
+}
+.device-table th.sortable:hover {
+    background: #ffe9a8;
+}
+.device-table th .sort-arrow {
+    margin-left: 3px;
+    font-size: 11px;
+    vertical-align: middle;
+}
 /* Empty/error placeholder as a table row: table and its scrollbar stay in place */
 .device-table td.devices-empty-cell {
     text-align: center;
@@ -832,4 +845,43 @@ iframe {
 }
 .event-log-backup-error .event-log-message {
     color: #a12a2a;
+}
+
+/* Ячейка последнего события целевой прошивки в таблице устройств */
+.tp-cell {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    white-space: nowrap;
+    font-size: 12px;
+}
+
+.tp-badge {
+    display: inline-block;
+    border-radius: 4px;
+    padding: 0 5px;
+    font-size: 11px;
+    font-weight: bold;
+}
+
+.tp-badge.tp-ok {
+    background: #e2f5e6;
+    color: #147a28;
+}
+
+.tp-badge.tp-downloaded {
+    background: #e3f0ff;
+    color: #1a5fb4;
+}
+
+.tp-badge.tp-error {
+    background: #fde3e3;
+    color: #b00020;
+    cursor: help;
+}
+
+.tp-time {
+    color: #777;
+    font-size: 11px;
 }

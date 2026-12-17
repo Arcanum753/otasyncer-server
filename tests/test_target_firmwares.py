@@ -354,6 +354,183 @@ def test_legacy_target_projects_migrate_once(target_env):
     assert app.find_target_project("ATmega328P", "Other") is None
 
 
+def test_pause_freezes_manifest_and_ingest(target_env):
+    app.create_target_project("ATmega328P", "PauseProj", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("ATmega328P", "PauseProj", src)
+
+    mac = "58:2A:BD:00:00:05"
+    app.device_storage.update_device({
+        "mac": mac, "deviceName": "PauseDevice", "deviceSerial": "P05",
+        "ip": "127.0.0.5", "target": "esp32-isp-progclient",
+    })
+    app.device_storage.set_update_policy(mac, target=True)
+    client = app.app.test_client()
+
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=PauseProj&ver=1.0.0&mac={mac}")
+    assert r.get_json()["has_file"] is True
+
+    r = client.post("/api/target-firmwares/pause", json={
+        "chip": "ATmega328P", "project": "PauseProj", "paused": True,
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+    assert r.get_json()["success"] is True
+    assert app.find_target_project("ATmega328P", "PauseProj")["paused"] is True
+    with open(app._target_card_path("ATmega328P", "PauseProj"), encoding="utf-8") as f:
+        assert json.load(f)["paused"] is True
+
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=PauseProj&ver=1.0.0&mac={mac}")
+    assert r.get_json()["has_file"] is False
+
+    # Автоподхват на паузе пропускает карточку со статусом paused.
+    app.set_target_ingest("ATmega328P", "PauseProj", True, target_env)
+    ingest_src = os.path.join(target_env, "build_paused.hex")
+    _write_hex(ingest_src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
+    past = 1
+    os.utime(ingest_src, (past, past))
+    app.target_ingest_once()
+    status = app._TARGET_INGEST_STATUS[("ATmega328P", "PauseProj")]
+    assert status["error"] == "paused"
+    assert status["last_file"] == ""
+    assert status["stable"] is False
+    assert len(app.target_files_for_project("ATmega328P", "PauseProj")) == 1
+
+    # Ручная загрузка на паузе остаётся доступной.
+    upload_src = os.path.join(target_env, "manual.hex")
+    _write_hex(upload_src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
+    rec2 = app.add_target_file("ATmega328P", "PauseProj", upload_src)
+    assert rec2["version"] == "1.0.2"
+
+    r = client.post("/api/target-firmwares/pause", json={
+        "chip": "ATmega328P", "project": "PauseProj", "paused": False,
+    })
+    assert r.status_code == 200
+    assert app.find_target_project("ATmega328P", "PauseProj")["paused"] is False
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=PauseProj&ver=1.0.1&mac={mac}")
+    assert r.get_json()["has_file"] is True
+
+
+def test_latest_devices_summary(target_env):
+    app.create_target_project("ATmega328P", "LatestDev", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    old_rec = app.add_target_file("ATmega328P", "LatestDev", src)
+    new_rec = app.add_target_file("ATmega328P", "LatestDev", src)
+
+    mac_a = "58:2A:BD:00:00:0A"
+    mac_b = "58:2A:BD:00:00:0B"
+    app.device_storage.update_device({
+        "mac": mac_a, "deviceName": "DevA", "deviceSerial": "A",
+        "ip": "127.0.0.10", "target": "esp32-isp-progclient",
+    })
+    app.device_storage.update_device({
+        "mac": mac_b, "deviceName": "DevB", "deviceSerial": "B",
+        "ip": "127.0.0.11", "target": "esp32-isp-progclient",
+    })
+    client = app.app.test_client()
+
+    # Старая версия — в latest_devices не попадает.
+    r = client.post("/api/target-firmwares/report", json={
+        "mac": mac_a, "chip": "ATmega328P", "project": "LatestDev",
+        "version": old_rec["version"], "filename": old_rec["filename"],
+        "event": "downloaded", "ok": True,
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+
+    for mac, event, ok, error in [
+        (mac_a, "downloaded", True, ""),
+        (mac_a, "flashed", True, ""),
+        (mac_b, "downloaded", True, ""),
+        (mac_b, "flashed", False, "verify failed"),
+    ]:
+        r = client.post("/api/target-firmwares/report", json={
+            "mac": mac, "chip": "ATmega328P", "project": "LatestDev",
+            "version": new_rec["version"], "filename": new_rec["filename"],
+            "event": event, "ok": ok, "error": error,
+        })
+        assert r.status_code == 200, (r.status_code, r.data)
+
+    data = client.get("/api/target-firmwares").get_json()
+    card = data["cards"][0]
+    latest_devices = card["latest_devices"]
+    assert len(latest_devices) == 2
+    by_mac = {d["mac"]: d for d in latest_devices}
+    # Для устройства берётся последнее событие по времени.
+    assert by_mac[mac_a]["event"] == "flashed" and by_mac[mac_a]["ok"] is True
+    assert by_mac[mac_b]["event"] == "flashed" and by_mac[mac_b]["ok"] is False
+    assert by_mac[mac_b]["error"] == "verify failed"
+    assert by_mac[mac_a]["deviceName"] == "DevA"
+    assert by_mac[mac_a]["ip"] == "127.0.0.10"
+    assert all(d["version"] == new_rec["version"] for d in latest_devices)
+
+
+def test_report_saves_last_target_prog_on_device(target_env):
+    app.create_target_project("ATmega328P", "DevProg", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("ATmega328P", "DevProg", src)
+
+    mac = "58:2A:BD:00:00:0C"
+    app.device_storage.update_device({
+        "mac": mac, "deviceName": "ProgDevice", "deviceSerial": "C",
+        "ip": "127.0.0.12", "target": "esp32-isp-progclient",
+    })
+    client = app.app.test_client()
+
+    r = client.post("/api/target-firmwares/report", json={
+        "mac": mac, "chip": "ATmega328P", "project": "DevProg",
+        "version": rec["version"], "filename": rec["filename"],
+        "event": "downloaded", "ok": True,
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+    dev = app.device_storage.get_device_by_mac(mac)
+    tp = dev.lastTargetProg
+    assert tp["event"] == "downloaded"
+    assert tp["chip"] == "ATmega328P" and tp["project"] == "DevProg"
+    assert tp["version"] == rec["version"] and tp["filename"] == rec["filename"]
+    assert tp["ok"] is True and tp["error"] == "" and tp["timestamp"]
+
+    r = client.post("/api/target-firmwares/report", json={
+        "mac": mac, "chip": "ATmega328P", "project": "DevProg",
+        "version": rec["version"], "filename": rec["filename"],
+        "event": "flashed", "ok": False, "error": "verify failed",
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+    devices = client.get("/api/devices").get_json()["devices"]
+    tp = [d for d in devices if d["mac"] == mac][0]["lastTargetProg"]
+    assert tp["event"] == "flashed" and tp["ok"] is False
+    assert tp["error"] == "verify failed"
+
+    # Старые записи devices_db.json без lastTargetProg загружаются.
+    old_db = os.path.join(target_env, "old_devices_db.json")
+    with open(old_db, "w", encoding="utf-8") as f:
+        json.dump({"devices": [{
+            "mac": "AA:BB:CC:DD:EE:FF", "deviceName": "LegacyDev",
+            "ip": "127.0.0.99", "lastSeen": "2026-01-01T00:00:00+00:00",
+        }]}, f)
+    storage = app.DeviceStorage(old_db)
+    legacy = storage.get_device_by_mac("AA:BB:CC:DD:EE:FF")
+    assert legacy is not None and legacy.lastTargetProg == {}
+
+
+def test_load_display_format_adds_missing_last_target_prog(target_env, monkeypatch):
+    fmt_path = os.path.join(target_env, "display_format_test.json")
+    with open(fmt_path, "w", encoding="utf-8") as f:
+        json.dump({"columns": [{"field": "status", "label": "Status", "visible": True}]}, f)
+    monkeypatch.setattr(app, "DISPLAY_FORMAT_FILE", fmt_path)
+    fmt = app.load_display_format()
+    fields = [c["field"] for c in fmt["columns"]]
+    assert fields[0] == "status"
+    assert "lastTargetProg" in fields
+    assert any(c["field"] == "lastTargetProg" and c["label"] == "Target Prog"
+               and c["visible"] is True for c in fmt["columns"])
+    # Загрузка не перезаписывает файл.
+    with open(fmt_path, encoding="utf-8") as f:
+        saved = json.load(f)
+    assert [c["field"] for c in saved["columns"]] == ["status"]
+
+
 def test_load_config_migrates_legacy_key(target_env, monkeypatch):
     shutil.rmtree(app.TARGET_PROJECTS_DIR, ignore_errors=True)
     legacy_path = os.path.join(smoke_test.TEST_DIR, "legacy_config.json")
