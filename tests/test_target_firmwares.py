@@ -23,6 +23,7 @@ def target_env():
     assert app.save_config(app.config)
     app._TARGET_INGEST_SNAPSHOT.clear()
     app._TARGET_INGEST_STATUS.clear()
+    app._TARGET_INGEST_WAKEUP.clear()
     app.device_storage.clear_all()
     yield target_dir
 
@@ -57,6 +58,28 @@ def test_create_duplicate_and_length(target_env):
 
     with pytest.raises(ValueError, match="длиннее"):
         app.create_target_project("ATmega328P", "Project_Name_16X", "1.0.0")
+
+
+def test_project_name_allows_dash_and_underscore(target_env):
+    app.create_target_project("AVR", "Proj_Name-1", "1.0.0")
+    assert app.find_target_project("AVR", "Proj_Name-1") is not None
+    assert app.find_target_project("AVR", "proj_name-1") is not None
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("AVR", "Proj_Name-1", src)
+    assert rec["version"] == "1.0.1"
+    assert rec["filename"] == "AVR-Proj_Name-1-1.0.1.hex"
+    assert app.latest_target_firmware("AVR", "Proj_Name-1")["filename"] == rec["filename"]
+
+    with pytest.raises(ValueError, match="already exists"):
+        app.create_target_project("AVR", "Proj_Name-1", "1.0.0")
+    with pytest.raises(ValueError, match=r"\[A-Za-z0-9_-\]"):
+        app.create_target_project("AVR", "Bad Name", "1.0.0")
+    with pytest.raises(ValueError, match=r"\[A-Za-z0-9_-\]"):
+        app.create_target_project("AVR", "Bad.Name", "1.0.0")
+    # chip по-прежнему допускает только буквы, цифры и подчёркивание.
+    with pytest.raises(ValueError, match="chip"):
+        app.create_target_project("Bad-Chip", "Proj", "1.0.0")
 
 
 def test_upload_increment_name_and_delete(target_env):
@@ -529,6 +552,163 @@ def test_load_display_format_adds_missing_last_target_prog(target_env, monkeypat
     with open(fmt_path, encoding="utf-8") as f:
         saved = json.load(f)
     assert [c["field"] for c in saved["columns"]] == ["status"]
+
+
+def test_save_ingest_clears_stale_status_and_wakes_worker(target_env):
+    app.create_target_project("ATmega328P", "IngProj", "1.0.0")
+    app._TARGET_INGEST_STATUS[("ATmega328P", "IngProj")] = {
+        "last_check": "old", "last_file": "old.bin", "error": "old error", "stable": False,
+    }
+    assert not app._TARGET_INGEST_WAKEUP.is_set()
+    client = app.app.test_client()
+    r = client.post("/api/target-firmwares/ingest", json={
+        "chip": "ATmega328P", "project": "IngProj", "enabled": False, "path": "",
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+    assert ("ATmega328P", "IngProj") not in app._TARGET_INGEST_STATUS
+    assert app._TARGET_INGEST_WAKEUP.is_set()
+    data = client.get("/api/target-firmwares").get_json()
+    card = next(c for c in data["cards"] if c["project"] == "IngProj")
+    assert card["ingest_status"] == {}
+    assert card["auto_ingest"] == {"enabled": False, "path": ""}
+
+
+def test_rename_updates_connected_programmer_devices_immediately(target_env, monkeypatch):
+    app.create_target_project("ATmega328P", "DevRen", "1.0.0")
+    mac = "58:2A:BD:00:00:0E"
+    app.device_storage.update_device({
+        "mac": mac, "deviceName": "ProgDev", "deviceSerial": "P",
+        "ip": "127.0.0.14", "target": "esp32-isp-progclient",
+    })
+    calls = []
+
+    class FakeResp:
+        def __init__(self, status_code=200, text=""):
+            self.status_code = status_code
+            self.text = text
+
+    def fake_get(url, **kwargs):
+        calls.append(("GET", url, kwargs.get("auth")))
+        if url.endswith("/project/info"):
+            return FakeResp(200, "progproj|DevRen|input\nprogchip|ATmega328P|select\n")
+        if "/project/save?" in url:
+            return FakeResp(200, "OK")
+        if url.endswith("/progclient/info"):
+            return FakeResp(200, "enabled|checked|chk\n")
+        return FakeResp(404, "")
+
+    def fake_post(url, **kwargs):
+        calls.append(("POST", url, kwargs.get("auth")))
+        if url.endswith("/progclient/check"):
+            return FakeResp(200, '{"success":true}')
+        return FakeResp(404, "")
+
+    monkeypatch.setattr(app.requests, "get", fake_get)
+    monkeypatch.setattr(app.requests, "post", fake_post)
+    client = app.app.test_client()
+    r = client.post("/api/target-firmwares/rename", json={
+        "chip": "ATmega328P", "project": "DevRen", "new_project": "Dev-Renamed_2",
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+    data = r.get_json()
+    assert data["success"] is True
+    updates = data["device_updates"]
+    assert len(updates) == 1
+    assert updates[0]["status"] == "updated"
+    assert updates[0]["checkTriggered"] is True
+    assert any(m == "GET" and "/project/save?" in u and "progproj=Dev-Renamed_2" in u
+               for m, u, _auth in calls)
+    assert any(m == "POST" and u.endswith("/progclient/check") for m, u, _auth in calls)
+    assert app.find_target_project("ATmega328P", "Dev-Renamed_2") is not None
+    assert app.find_target_project("ATmega328P", "DevRen") is None
+
+
+def test_rename_project_preserves_history(target_env, monkeypatch):
+    monkeypatch.setattr(app, "_sync_progclient_devices_rename", lambda *a, **k: [])
+    app.create_target_project("ATmega328P", "TestOlolo", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("ATmega328P", "TestOlolo", src)
+    old_card_path = app._target_card_path("ATmega328P", "TestOlolo")
+    old_log_path = app._target_log_path("ATmega328P", "TestOlolo")
+
+    mac = "58:2A:BD:00:00:0D"
+    app.device_storage.update_device({
+        "mac": mac, "deviceName": "RenameDevice", "deviceSerial": "D",
+        "ip": "127.0.0.13", "target": "esp32-isp-progclient",
+    })
+    app.device_storage.set_update_policy(mac, target=True)
+    client = app.app.test_client()
+
+    r = client.post("/api/target-firmwares/report", json={
+        "mac": mac, "chip": "ATmega328P", "project": "TestOlolo",
+        "version": rec["version"], "filename": rec["filename"],
+        "event": "downloaded", "ok": True,
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+    dev = app.device_storage.get_device_by_mac(mac)
+    assert dev.lastTargetProg["project"] == "TestOlolo"
+
+    r = client.post("/api/target-firmwares/rename", json={
+        "chip": "ATmega328P", "project": "TestOlolo", "new_project": "Nice-Proj",
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+    data = r.get_json()
+    assert data["success"] is True
+    assert data["renamed_files"] == 1
+    assert data["card"]["project"] == "Nice-Proj"
+    assert data["card"]["version"] == rec["version"]
+
+    # Старые файлы исчезли, новые созданы.
+    assert app.find_target_project("ATmega328P", "TestOlolo") is None
+    card = app.find_target_project("ATmega328P", "Nice-Proj")
+    assert card is not None and card["paused"] is False
+    new_filename = "ATmega328P-Nice-Proj-1.0.1.hex"
+    assert not os.path.exists(old_card_path)
+    assert not os.path.exists(old_log_path)
+    assert os.path.isfile(app._target_card_path("ATmega328P", "Nice-Proj"))
+    assert os.path.isfile(app._target_log_path("ATmega328P", "Nice-Proj"))
+    assert not os.path.exists(os.path.join(target_env, rec["filename"]))
+    assert os.path.isfile(os.path.join(target_env, new_filename))
+
+    # История лога переписана на новое имя.
+    log = app._read_target_log("ATmega328P", "Nice-Proj")
+    assert len(log["events"]) == 1
+    assert log["events"][0]["project"] == "Nice-Proj"
+    assert log["events"][0]["filename"] == new_filename
+
+    # lastTargetProg устройства переведён на новое имя.
+    dev = app.device_storage.get_device_by_mac(mac)
+    assert dev.lastTargetProg["project"] == "Nice-Proj"
+    assert dev.lastTargetProg["filename"] == new_filename
+
+    # Манифест работает по новому имени; отчёт по старому — 404.
+    r = client.get(f"/prog-manifest.json?chip=ATmega328P&project=Nice-Proj&ver=1.0.0&mac={mac}")
+    mdata = r.get_json()
+    assert mdata["has_file"] is True and mdata["filename"] == new_filename
+    r = client.post("/api/target-firmwares/report", json={
+        "mac": mac, "chip": "ATmega328P", "project": "TestOlolo",
+        "version": rec["version"], "filename": rec["filename"],
+        "event": "downloaded", "ok": True,
+    })
+    assert r.status_code == 404
+    r = client.post("/api/target-firmwares/report", json={
+        "mac": mac, "chip": "ATmega328P", "project": "Nice-Proj",
+        "version": rec["version"], "filename": new_filename,
+        "event": "flashed", "ok": True,
+    })
+    assert r.status_code == 200, (r.status_code, r.data)
+
+    # Конфликт имён и недопустимое имя отклоняются.
+    app.create_target_project("ATmega328P", "OtherPrj", "1.0.0")
+    r = client.post("/api/target-firmwares/rename", json={
+        "chip": "ATmega328P", "project": "Nice-Proj", "new_project": "OtherPrj",
+    })
+    assert r.status_code == 409
+    r = client.post("/api/target-firmwares/rename", json={
+        "chip": "ATmega328P", "project": "Nice-Proj", "new_project": "bad name",
+    })
+    assert r.status_code == 400
 
 
 def test_load_config_migrates_legacy_key(target_env, monkeypatch):

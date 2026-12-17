@@ -101,6 +101,17 @@ python app.py
 `1.0.09` → `1.0.10`); удаление файла не уменьшает счётчик. Ручная загрузка
 и автоподхват используют общий `add_target_file`.
 
+Имена: `chip` — `[A-Za-z0-9_]`, `project` — `[A-Za-z0-9_-]` (1..16 символов);
+пробелы и прочие символы в UI-полях удаляются при вводе, API отклоняет их с ошибкой.
+
+Переименование проекта (chip не меняется): `POST /api/target-firmwares/rename`
+с `{"chip","project","new_project"}` переименовывает card/log JSON и все hosted-файлы
+под `{chip}-{new_project}-{version}.{ext}`, обновляет `project`/`filename` в событиях
+лога и `lastTargetProg` устройств. Одновременно сервер обновляет project на онлайн-устройствах
+с `target` `*progclient`, у которых текущая пара совпадает со старой: `GET /project/save`
+на устройстве, затем `/progclient/check` (если sync включён); результат — в `device_updates`.
+Старое имя проекта больше не принимается: устройства должны использовать новое имя в настройках.
+
 Удаление карточки — мягкое: `POST /api/target-firmwares/delete-card` перемещает
 `card.json`, `log.json` и все hosted-файлы в
 `deleted/<chip>-<project>__<YYYYMMDD_HHMMSS>/` (`firmware/` внутри). Ничего не стирается.
@@ -118,7 +129,8 @@ python app.py
 Автоподхват (`target_ingest`) — daemon-поток: для включённых карточек берёт самый свежий
 `.hex/.bin` из папки, ждёт стабильности `(size, mtime)` между двумя проверками и возраст
 `mtime >= 1.5 s`, затем сравнивает MD5 с последней hosted-версией; совпадение — пропуск.
-Тесты: `tests/test_target_firmwares.py`.
+Сохранение настроек (`POST /api/target-firmwares/ingest`) сбрасывает снимок/статус карточки
+и будит поток немедленно (не ждёт `poll_interval_s`). Тесты: `tests/test_target_firmwares.py`.
 
 Известные проблемы и результаты HIL (2026-12-15):
 - **Исправлено:** при наличии в папке автоподхвата `.hex` и `.bin` с одинаковым `mtime`
@@ -198,6 +210,7 @@ FS-обновление с сохранением настроек: `POST /api/d
 - `POST /api/target-firmwares/report` — событие `downloaded`/`flashed` от `module_progclient`
   (обновляет `lastTargetProg` устройства)
 - `POST /api/target-firmwares/pause` — пауза/возобновление карточки (`{"chip","project","paused"}`)
+- `POST /api/target-firmwares/rename` — переименовать проект карточки (`{"chip","project","new_project"}`)
 - `POST /api/target-firmwares/delete-card` — мягко переместить карточку и файлы в `deleted/`
 - `GET /target-firmwares/log/<chip>/<project>` — полный JSON-лог карточки
 - `GET/POST /api/devices`, `GET /api/device/<mac>`, `POST /api/device/<mac>/update-policy`

@@ -91,7 +91,7 @@
         <div class="tf-topbar">
             <div class="tf-create">
                 <input type="text" id="new-chip" placeholder="Chip (ATmega328P)" title="Только A-Z, a-z, 0-9 и _. Например, ATmega328P." maxlength="24">
-                <input type="text" id="new-project" placeholder="Project (MyAVRProj)" title="1-16 символов [A-Za-z0-9_]; входит в имя файла (≤30)." maxlength="16">
+                <input type="text" id="new-project" placeholder="Project (MyAVRProj)" title="1-16 символов [A-Za-z0-9_-]; пробелы и спецсимволы удаляются; входит в имя файла (≤30)." maxlength="16">
                 <input type="text" id="new-version" placeholder="Version" value="1" title="Числовая версия: 1 или 1.0.2. Новая загрузка увеличит последний сегмент." maxlength="16">
                 <button class="button" onclick="createCard()">Create project</button>
             </div>
@@ -107,6 +107,7 @@
     <script>
     let cardsData = [];
     const activeTabs = new Map();
+    const cardStatus = new Map();
     const VIEW_STORAGE_KEY = 'targetFirmwaresView';
     let viewMode = 'grid';
 
@@ -114,6 +115,10 @@
         return String(text == null ? '' : text)
             .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+
+    function sanitizeProjectName(value) {
+        return String(value || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 16);
     }
 
     function fmtBytes(n) {
@@ -137,6 +142,15 @@
         if (!el) return;
         el.textContent = text || '';
         el.classList.toggle('tf-error', !!error);
+    }
+
+    function setCardStatus(card, text, error) {
+        if (!card) return;
+        const key = cardKey(card.chip, card.project);
+        if (text) cardStatus.set(key, {text: text, error: !!error});
+        else cardStatus.delete(key);
+        const idx = cardsData.findIndex(c => c.chip === card.chip && c.project === card.project);
+        if (idx >= 0) setStatus(document.getElementById('status-' + idx), text, error);
     }
 
     function getActiveTab(card) {
@@ -240,6 +254,11 @@
             '" placeholder="auto" maxlength="16">' +
             '<span class="tf-hint">Для следующей ручной загрузки. Пусто = автоинкремент; ' +
             'иначе версия должна быть новее текущей.</span></label>';
+        html += '<div class="tf-row"><input type="text" data-rename-input="' + idx +
+            '" value="' + escapeHtml(card.project) + '" placeholder="Новое имя проекта" maxlength="16">' +
+            '<button class="button" data-rename="' + idx + '">Переименовать</button></div>';
+        html += '<div class="tf-hint">Будут переименованы карточка, лог и все файлы прошивок. ' +
+            'Устройства должны использовать новое имя проекта.</div>';
         html += '<div class="tf-danger-zone">' +
             '<button class="button-delete" data-delete-card="' + idx + '">Удалить проект</button></div>';
         return html + '</div>';
@@ -275,7 +294,10 @@
                 '" data-card-tab="settings" data-card-index="' + idx + '">Настройки</button></div>';
             html += renderWorkPane(card, idx);
             html += renderSettingsPane(card, idx);
-            html += '<div id="status-' + idx + '" class="tf-status"></div>';
+            const st = cardStatus.get(cardKey(card.chip, card.project));
+            html += '<div id="status-' + idx + '" class="tf-status' +
+                (st && st.error ? ' tf-error' : '') + '">' +
+                (st ? escapeHtml(st.text) : '') + '</div>';
             html += '</div>';
         });
         root.innerHTML = html;
@@ -323,7 +345,9 @@
 
     function createCard() {
         const chip = document.getElementById('new-chip').value.trim();
-        const project = document.getElementById('new-project').value.trim();
+        const projectInput = document.getElementById('new-project');
+        const project = sanitizeProjectName(projectInput.value);
+        projectInput.value = project;
         const version = document.getElementById('new-version').value.trim() || '1';
         const st = document.getElementById('create-status');
         setStatus(st, 'Creating...', false);
@@ -346,22 +370,21 @@
         if (!card) return;
         const versionInput = document.querySelector('[data-version="' + idx + '"]');
         const version = versionInput ? versionInput.value.trim() : '';
-        const st = document.getElementById('status-' + idx);
         const fd = new FormData();
         fd.append('chip', card.chip);
         fd.append('project', card.project);
         if (version) fd.append('version', version);
         fd.append('file', file);
-        setStatus(st, 'Uploading ' + file.name + '...', false);
+        setCardStatus(card, 'Uploading ' + file.name + '...', false);
         fetch('/api/target-firmwares/upload', {method: 'POST', body: fd})
             .then(async r => {
                 const data = await r.json().catch(() => ({}));
                 if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
-                setStatus(st, 'Uploaded: ' + data.file.filename, false);
+                setCardStatus(card, 'Uploaded: ' + data.file.filename, false);
                 if (versionInput) versionInput.value = '';
                 loadCards();
             })
-            .catch(err => setStatus(st, 'Error: ' + err.message, true));
+            .catch(err => setCardStatus(card, 'Error: ' + err.message, true));
     }
 
     function togglePause(idx) {
@@ -385,13 +408,58 @@
         });
     }
 
+    function renameCard(idx) {
+        const card = cardByIndex(idx);
+        if (!card) return;
+        const input = document.querySelector('[data-rename-input="' + idx + '"]');
+        const newProject = input ? sanitizeProjectName(input.value) : '';
+        if (input) input.value = newProject;
+        if (!newProject) {
+            setCardStatus(card, 'Введите новое имя проекта', true);
+            return;
+        }
+        if (newProject === card.project) return;
+        if (!confirm('Переименовать проект ' + card.project + ' → ' + newProject +
+                     '?\nКарточка, лог и все файлы прошивок будут переименованы, ' +
+                     'а онлайн-программаторы получат новое имя проекта.')) return;
+        const oldProject = card.project;
+        setCardStatus(card, 'Renaming to ' + newProject + '...', false);
+        fetch('/api/target-firmwares/rename', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+                chip: card.chip,
+                project: oldProject,
+                new_project: newProject
+            })
+        }).then(async r => {
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
+            const newCard = data.card || {chip: card.chip, project: newProject};
+            const oldKey = cardKey(card.chip, oldProject);
+            activeTabs.delete(oldKey);
+            activeTabs.set(cardKey(newCard.chip, newCard.project), 'settings');
+            cardStatus.delete(oldKey);
+            const updates = data.device_updates || [];
+            const updated = updates.filter(u => u.status === 'updated');
+            const failed = updates.filter(u => u.status === 'error');
+            let msg = 'Renamed: ' + oldProject + ' → ' + newProject;
+            if (updated.length) msg += ' · devices updated: ' + updated.length;
+            if (failed.length) {
+                msg += ' · device errors: ' + failed.map(u =>
+                    (u.deviceName || u.ip || '?') + ': ' + (u.message || 'error')).join('; ');
+            }
+            setCardStatus(newCard, msg, failed.length > 0 && updated.length === 0);
+            loadCards();
+        }).catch(err => setCardStatus(card, 'Error: ' + err.message, true));
+    }
+
     function saveIngest(idx) {
         const card = cardByIndex(idx);
         if (!card) return;
         const pathEl = document.querySelector('[data-ingest-path="' + idx + '"]');
         const enabledEl = document.querySelector('[data-ingest-enabled="' + idx + '"]');
-        const st = document.getElementById('status-' + idx);
-        setStatus(st, 'Saving auto-ingest...', false);
+        setCardStatus(card, 'Saving auto-ingest...', false);
         fetch('/api/target-firmwares/ingest', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -404,9 +472,9 @@
         }).then(async r => {
             const data = await r.json().catch(() => ({}));
             if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
-            setStatus(st, 'Auto-ingest saved', false);
+            setCardStatus(card, 'Auto-ingest saved', false);
             loadCards();
-        }).catch(err => setStatus(st, 'Error: ' + err.message, true));
+        }).catch(err => setCardStatus(card, 'Error: ' + err.message, true));
     }
 
     function deleteFile(idx, fileIndex) {
@@ -414,7 +482,6 @@
         if (!card || !card.files || !card.files[fileIndex]) return;
         const f = card.files[fileIndex];
         if (!confirm('Удалить ' + f.filename + '?')) return;
-        const st = document.getElementById('status-' + idx);
         fetch('/api/target-firmwares/delete', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
@@ -422,9 +489,9 @@
         }).then(async r => {
             const data = await r.json().catch(() => ({}));
             if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
-            setStatus(st, 'Deleted: ' + f.filename, false);
+            setCardStatus(card, 'Deleted: ' + f.filename, false);
             loadCards();
-        }).catch(err => setStatus(st, 'Error: ' + err.message, true));
+        }).catch(err => setCardStatus(card, 'Error: ' + err.message, true));
     }
 
     function deleteCard(idx) {
@@ -454,6 +521,15 @@
         }
     });
 
+    document.addEventListener('input', function(e) {
+        const el = e.target;
+        if (!el) return;
+        if (el.id === 'new-project' || el.hasAttribute('data-rename-input')) {
+            const clean = sanitizeProjectName(el.value);
+            if (el.value !== clean) el.value = clean;
+        }
+    });
+
     document.addEventListener('click', function(e) {
         const viewBtn = e.target.getAttribute('data-view');
         if (viewBtn !== null) { applyViewMode(viewBtn, true); return; }
@@ -469,6 +545,8 @@
         }
         const pauseIdx = e.target.getAttribute('data-pause');
         if (pauseIdx !== null) { togglePause(pauseIdx); return; }
+        const renameIdx = e.target.getAttribute('data-rename');
+        if (renameIdx !== null) { renameCard(renameIdx); return; }
         const cardDelIdx = e.target.getAttribute('data-delete-card');
         if (cardDelIdx !== null) { deleteCard(cardDelIdx); return; }
         const saveIdx = e.target.getAttribute('data-ingest-save');

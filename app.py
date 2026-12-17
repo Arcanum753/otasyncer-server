@@ -564,6 +564,27 @@ class DeviceStorage:
             self._save()
             return dev
 
+    def rename_target_prog(self, chip: str, old_project: str, new_project: str,
+                           filename_map: Optional[dict] = None) -> bool:
+        """Обновить имя проекта в lastTargetProg устройств после переименования карточки."""
+        filename_map = filename_map or {}
+        changed = False
+        with self._lock:
+            for dev in self._devices.values():
+                tp = dev.lastTargetProg
+                if not isinstance(tp, dict):
+                    continue
+                if tp.get("chip") != chip or tp.get("project") != old_project:
+                    continue
+                tp["project"] = new_project
+                old_name = tp.get("filename")
+                if old_name in filename_map:
+                    tp["filename"] = filename_map[old_name]
+                changed = True
+            if changed:
+                self._save()
+        return changed
+
     def set_last_target_prog(self, mac: Optional[str] = None, ip: Optional[str] = None,
                              data: Optional[dict] = None) -> Optional[DeviceInfo]:
         """
@@ -713,15 +734,17 @@ def normalize_firmware_dirs(dirs):
 TARGET_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 _TARGET_LOCK = threading.RLock()
 _TARGET_INGEST_SNAPSHOT = {}
+_TARGET_INGEST_WAKEUP = threading.Event()
 
 
-def _valid_target_token(value: str, max_len: int = 0) -> bool:
-    """Проверить chip/project: только буквы, цифры и подчёркивание."""
+def _valid_target_token(value: str, max_len: int = 0, allow_dash: bool = False) -> bool:
+    """Проверить chip/project: буквы, цифры, подчёркивание (дефис — только для project)."""
     if not isinstance(value, str) or not value:
         return False
     if max_len and len(value) > max_len:
         return False
-    return re.match(r"^[A-Za-z0-9_]+$", value) is not None
+    pattern = r"^[A-Za-z0-9_-]+$" if allow_dash else r"^[A-Za-z0-9_]+$"
+    return re.match(pattern, value) is not None
 
 
 def parse_version(value) -> Optional[tuple]:
@@ -788,8 +811,8 @@ def validate_target_name(chip: str, project: str, version: str, ext: str):
     """
     if not _valid_target_token(chip):
         return False, "chip: допустимы только буквы, цифры и _", 0
-    if not _valid_target_token(project, TARGET_PROJECT_MAX_LEN):
-        return False, f"project: 1..{TARGET_PROJECT_MAX_LEN} символов [A-Za-z0-9_]", 0
+    if not _valid_target_token(project, TARGET_PROJECT_MAX_LEN, allow_dash=True):
+        return False, f"project: 1..{TARGET_PROJECT_MAX_LEN} символов [A-Za-z0-9_-]", 0
     if parse_version(version) is None:
         return False, "version: ожидается числовая версия, например 1 или 1.0.2", 0
     ext = ext.lstrip(".").lower()
@@ -922,14 +945,14 @@ def _target_card_filename(chip: str, project: str) -> str:
 
 def _target_card_path(chip: str, project: str) -> str:
     """Путь к JSON-файлу карточки."""
-    if not _valid_target_token(chip) or not _valid_target_token(project, TARGET_PROJECT_MAX_LEN):
+    if not _valid_target_token(chip) or not _valid_target_token(project, TARGET_PROJECT_MAX_LEN, allow_dash=True):
         raise ValueError("bad target project name")
     return os.path.join(TARGET_PROJECTS_DIR, _target_card_filename(chip, project))
 
 
 def _target_log_path(chip: str, project: str) -> str:
     """Путь к JSON-файлу лога карточки."""
-    if not _valid_target_token(chip) or not _valid_target_token(project, TARGET_PROJECT_MAX_LEN):
+    if not _valid_target_token(chip) or not _valid_target_token(project, TARGET_PROJECT_MAX_LEN, allow_dash=True):
         raise ValueError("bad target project name")
     return os.path.join(TARGET_PROJECTS_DIR, f"{chip}-{project}.log.json")
 
@@ -2919,6 +2942,8 @@ def set_target_ingest(chip: str, project: str, enabled: bool, path: str) -> dict
         card["auto_ingest"] = {"enabled": bool(enabled), "path": normalized_path}
         _save_card(card)
     _TARGET_INGEST_SNAPSHOT.pop((chip, project), None)
+    _TARGET_INGEST_STATUS.pop((chip, project), None)
+    _TARGET_INGEST_WAKEUP.set()
     _emit_target_event("target_ingest_changed",
                        f"Auto ingest {'enabled' if enabled else 'disabled'} {chip}/{project}", card)
     return card
@@ -2935,6 +2960,203 @@ def set_target_paused(chip: str, project: str, paused: bool) -> dict:
     _emit_target_event("target_paused" if paused else "target_resumed",
                        f"Target project {chip}/{project} {'paused' if paused else 'resumed'}", card)
     return card
+
+
+def _rename_device_auth_candidates():
+    """Варианты Basic-auth для обновления project на живых устройствах."""
+    auth = _device_auth()
+    if auth:
+        return [auth]
+    return [None, ("admin", "Admin12345")]
+
+
+def _progclient_device_request(method: str, ip: str, path: str, cfg: dict,
+                               **kwargs):
+    """HTTP-запрос к программатору с fallback авторизации."""
+    last = None
+    for auth in _rename_device_auth_candidates():
+        try:
+            if method == "get":
+                resp = _device_get(ip, path, cfg, auth)
+            else:
+                resp = _device_post(ip, path, cfg, auth, **kwargs)
+        except Exception as e:
+            return None, None, str(e)
+        last = (resp, auth)
+        if resp.status_code != 401:
+            return resp, auth, ""
+    return last[0], last[1], "HTTP 401"
+
+
+def _sync_progclient_devices_rename(chip: str, old_project: str,
+                                    new_project: str) -> list:
+    """Сразу обновить project на онлайн-программаторах, использующих старую пару."""
+    results = []
+    cfg = {
+        "port": _int_value(config.get("device_http_port"), 80, 1),
+        "timeout_s": 3,
+    }
+    for dev in device_storage.get_all_devices():
+        target = str(getattr(dev, "target", "") or "").lower()
+        if "progclient" not in target:
+            continue
+        if not getattr(dev, "isOnline", False):
+            continue
+        ip = _validate_ip(getattr(dev, "ip", ""))
+        if not ip:
+            continue
+        name = str(getattr(dev, "deviceName", "") or ip)
+        item = {"mac": getattr(dev, "mac", ""), "deviceName": name, "ip": ip,
+                "status": "updated", "message": ""}
+        try:
+            info_resp, auth, err = _progclient_device_request("get", ip, "/project/info", cfg)
+            if info_resp is None:
+                item.update(status="error", message=err or "no response")
+                results.append(item)
+                continue
+            if info_resp.status_code != 200:
+                item.update(status="error", message="project/info HTTP %s" % info_resp.status_code)
+                results.append(item)
+                continue
+            cvt = _parse_cvt(info_resp.text)
+            dev_chip = str(cvt.get("progchip") or "").strip()
+            dev_proj = str(cvt.get("progproj") or "").strip()
+            if (dev_chip.lower() != chip.lower()
+                    or dev_proj.lower() != old_project.lower()):
+                continue
+
+            save_path = ("/project/save?progproj=" + quote(new_project, safe="") +
+                         "&progchip=" + quote(chip, safe=""))
+            save_resp, _auth2, err = _progclient_device_request("get", ip, save_path, cfg)
+            if save_resp is None:
+                item.update(status="error", message=err or "no response")
+                results.append(item)
+                continue
+            if save_resp.status_code != 200 or save_resp.text.strip() != "OK":
+                item.update(status="error",
+                            message="project/save HTTP %s: %s" % (
+                                save_resp.status_code, (save_resp.text or "").strip()[:120]))
+                results.append(item)
+                continue
+
+            pc_info, _auth3, _err = _progclient_device_request("get", ip, "/progclient/info", cfg)
+            enabled = False
+            if pc_info is not None and pc_info.status_code == 200:
+                enabled = _parse_cvt(pc_info.text).get("enabled") == "checked"
+            if enabled:
+                chk_resp, _auth4, chk_err = _progclient_device_request(
+                    "post", ip, "/progclient/check", cfg)
+                if chk_resp is None:
+                    item.update(status="error", message="check: " + (chk_err or "no response"))
+                    results.append(item)
+                    continue
+                if chk_resp.status_code != 200:
+                    item.update(status="error",
+                                message="progclient/check HTTP %s" % chk_resp.status_code)
+                    results.append(item)
+                    continue
+                item["checkTriggered"] = True
+        except Exception as e:
+            item.update(status="error", message=str(e))
+        results.append(item)
+    return results
+
+
+def rename_target_project(chip: str, project: str, new_project: str) -> dict:
+    """
+    Переименовать проект карточки (chip не меняется) с сохранением истории:
+    переименовываются card/log JSON и все hosted-файлы; в логе обновляются
+    project и filename; lastTargetProg устройств также переводится на новое имя.
+    """
+    chip = (chip or "").strip()
+    project = (project or "").strip()
+    new_project = (new_project or "").strip()
+    with _TARGET_LOCK:
+        old_card_path = _target_card_path(chip, project)
+        card = _read_card(old_card_path)
+        if card is None:
+            raise ValueError("project not found")
+        chip = card["chip"]
+        old_project = card["project"]
+        if not new_project:
+            raise ValueError("new_project is required")
+        if not _valid_target_token(new_project, TARGET_PROJECT_MAX_LEN, allow_dash=True):
+            raise ValueError(f"new_project: 1..{TARGET_PROJECT_MAX_LEN} символов [A-Za-z0-9_-]")
+        if new_project.lower() == old_project.lower():
+            raise ValueError("new project name must differ")
+        if find_target_project(chip, new_project) is not None:
+            raise ValueError("project already exists")
+
+        files = target_files_for_project(chip, old_project)
+        filename_map = {}
+        for rec in files:
+            ok, err, _ = validate_target_name(chip, new_project, rec["version"], rec["ext"])
+            if not ok:
+                raise ValueError(err)
+            new_name = build_target_filename(chip, new_project, rec["version"], rec["ext"])
+            filename_map[rec["filename"]] = new_name
+
+        # Сначала проверяем все каталоги на коллизии имён, потом переименовываем.
+        for dir_path in _firmware_dir_paths():
+            for old_name, new_name in filename_map.items():
+                src = os.path.join(dir_path, old_name)
+                dst = os.path.join(dir_path, new_name)
+                if os.path.isfile(src) and os.path.exists(dst):
+                    raise ValueError(f"file already exists: {new_name}")
+
+        renamed_files = 0
+        for dir_path in _firmware_dir_paths():
+            for old_name, new_name in filename_map.items():
+                src = os.path.join(dir_path, old_name)
+                if not os.path.isfile(src):
+                    continue
+                os.replace(src, os.path.join(dir_path, new_name))
+                renamed_files += 1
+
+        new_card = dict(card)
+        new_card["project"] = new_project
+        _save_card(new_card)
+        os.remove(old_card_path)
+
+        old_log_path = _target_log_path(chip, old_project)
+        if os.path.isfile(old_log_path):
+            log = _read_target_log(chip, old_project)
+            for event in log["events"]:
+                if not isinstance(event, dict):
+                    continue
+                event["project"] = new_project
+                old_name = event.get("filename")
+                if old_name in filename_map:
+                    event["filename"] = filename_map[old_name]
+            log["chip"] = chip
+            log["project"] = new_project
+            _atomic_write_json(_target_log_path(chip, new_project), log)
+            os.remove(old_log_path)
+
+        old_key = (chip, old_project)
+        new_key = (chip, new_project)
+        if old_key in _TARGET_INGEST_STATUS:
+            _TARGET_INGEST_STATUS[new_key] = _TARGET_INGEST_STATUS.pop(old_key)
+        if old_key in _TARGET_INGEST_SNAPSHOT:
+            _TARGET_INGEST_SNAPSHOT[new_key] = _TARGET_INGEST_SNAPSHOT.pop(old_key)
+
+        try:
+            device_storage.rename_target_prog(chip, old_project, new_project, filename_map)
+        except Exception:
+            pass
+
+    _emit_target_event(
+        "target_project_renamed",
+        f"Target project {chip}/{old_project} renamed to {chip}/{new_project}",
+        new_card)
+    device_updates = _sync_progclient_devices_rename(chip, old_project, new_project)
+    return {
+        "card": new_card,
+        "old_project": old_project,
+        "new_project": new_project,
+        "renamed_files": renamed_files,
+        "device_updates": device_updates,
+    }
 
 
 def _unique_destination(directory: str, filename: str) -> str:
@@ -3119,7 +3341,8 @@ def _target_ingest_worker():
     """Фоновый автоподхват: стабильность (size, mtime), затем MD5 и ingest."""
     while True:
         interval = normalize_target_ingest(config.get("target_ingest", {}))["poll_interval_s"]
-        time.sleep(interval)
+        _TARGET_INGEST_WAKEUP.wait(interval)
+        _TARGET_INGEST_WAKEUP.clear()
         try:
             target_ingest_once()
         except Exception as e:
@@ -3683,6 +3906,24 @@ def api_target_firmwares_pause():
         return jsonify({"success": True, "card": card})
     except ValueError as e:
         return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/target-firmwares/rename', methods=['POST'])
+def api_target_firmwares_rename():
+    """Переименовать проект карточки с сохранением истории и файлов."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        result = rename_target_project(
+            (data.get("chip") or "").strip(),
+            (data.get("project") or "").strip(),
+            (data.get("new_project") or "").strip(),
+        )
+        return jsonify({"success": True, **result})
+    except ValueError as e:
+        status = 409 if "already exists" in str(e) else 400
+        return jsonify({"success": False, "error": str(e)}), status
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
