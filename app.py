@@ -56,7 +56,7 @@ TARGET_LOG_MAX_EVENTS = 200
 TARGET_FILENAME_MAX_LEN = 30
 TARGET_PROJECT_MAX_LEN = 16
 # Минимальный возраст и стабильность файла перед автоподхватом.
-TARGET_INGEST_MIN_AGE_S = 1.5
+TARGET_INGEST_MIN_AGE_S = 2.0
 TARGET_INGEST_MIN_INTERVAL_S = 2
 
 DEFAULT_CONFIG = {
@@ -798,6 +798,42 @@ def increment_version(value) -> str:
     return ".".join(parts)
 
 
+def _target_ext(value: str) -> Optional[str]:
+    """Нормализовать расширение target-файла: .binary/.bin -> bin, .hex -> hex."""
+    ext = (value or "").strip().lstrip(".").lower()
+    if ext == "hex":
+        return "hex"
+    if ext in ("bin", "binary"):
+        return "bin"
+    return None
+
+
+def _ts_to_iso(ts) -> str:
+    """Unix-время -> ISO UTC или пустая строка."""
+    if ts is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
+def _file_created_ns(st) -> int:
+    """Дата создания файла в нс: birthtime при наличии, иначе ctime (Windows — создание)."""
+    birth_ns = getattr(st, "st_birthtime_ns", None)
+    if birth_ns:
+        return int(birth_ns)
+    birth = getattr(st, "st_birthtime", None)
+    if birth:
+        return int(round(float(birth) * 1_000_000_000))
+    return int(getattr(st, "st_ctime_ns", int(st.st_ctime * 1_000_000_000)))
+
+
+def _file_created_ts(st) -> float:
+    """Дата создания файла в секундах."""
+    return _file_created_ns(st) / 1_000_000_000
+
+
 def build_target_filename(chip: str, project: str, version: str, ext: str) -> str:
     """Имя hosted-файла: {chip}-{project}-{version}.{ext}."""
     ext = ext.lstrip(".").lower()
@@ -815,9 +851,9 @@ def validate_target_name(chip: str, project: str, version: str, ext: str):
         return False, f"project: 1..{TARGET_PROJECT_MAX_LEN} символов [A-Za-z0-9_-]", 0
     if parse_version(version) is None:
         return False, "version: ожидается числовая версия, например 1 или 1.0.2", 0
-    ext = ext.lstrip(".").lower()
-    if ext not in ("hex", "bin"):
-        return False, "extension: только .hex или .bin", 0
+    ext = _target_ext(ext)
+    if ext is None:
+        return False, "extension: только .hex, .bin или .binary", 0
 
     max_len = 0
     for candidate_ext in ("hex", "bin"):
@@ -830,6 +866,22 @@ def validate_target_name(chip: str, project: str, version: str, ext: str):
     fixed = len(build_target_filename(chip, "", version, "bin"))
     available = max(0, TARGET_FILENAME_MAX_LEN - fixed)
     return True, "", min(TARGET_PROJECT_MAX_LEN, available)
+
+
+def _normalize_files_meta(value) -> dict:
+    """Нормализовать метаданные hosted-файлов (даты источника и подхвата)."""
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for fname, meta in value.items():
+        if not isinstance(fname, str) or not fname or not isinstance(meta, dict):
+            continue
+        result[fname] = {
+            "source_created": str(meta.get("source_created") or ""),
+            "source_modified": str(meta.get("source_modified") or ""),
+            "ingested_at": str(meta.get("ingested_at") or ""),
+        }
+    return result
 
 
 def _normalize_target_project(item) -> Optional[dict]:
@@ -855,6 +907,7 @@ def _normalize_target_project(item) -> Optional[dict]:
             "enabled": bool(auto.get("enabled", False)),
             "path": str(auto.get("path", "") or ""),
         },
+        "files_meta": _normalize_files_meta(item.get("files_meta")),
     }
 
 
@@ -2711,6 +2764,9 @@ def _target_file_record(card: dict, dir_path: str, fname: str) -> Optional[dict]
         mtime = os.path.getmtime(fpath)
     except OSError:
         return None
+    meta = (card.get("files_meta") or {}).get(fname)
+    if not isinstance(meta, dict):
+        meta = {}
     return {
         "chip": card["chip"],
         "project": card["project"],
@@ -2721,6 +2777,9 @@ def _target_file_record(card: dict, dir_path: str, fname: str) -> Optional[dict]
         "md5": calculate_md5(fpath) or "",
         "mtime": mtime,
         "ext": ext,
+        "source_created": str(meta.get("source_created") or ""),
+        "source_modified": str(meta.get("source_modified") or ""),
+        "ingested_at": str(meta.get("ingested_at") or "") or _ts_to_iso(mtime),
     }
 
 
@@ -2816,6 +2875,7 @@ def create_target_project(chip: str, project: str, initial_version: str = "1") -
             "version": version,
             "paused": False,
             "auto_ingest": {"enabled": False, "path": ""},
+            "files_meta": {},
         }
         _save_card(card)
     _emit_target_event("target_project_created", f"Target project {chip}/{project}", card)
@@ -2824,17 +2884,31 @@ def create_target_project(chip: str, project: str, initial_version: str = "1") -
 
 def add_target_file(chip: str, project: str, source_path: str,
                     version_override: Optional[str] = None,
-                    auto: bool = False) -> dict:
+                    auto: bool = False,
+                    source_meta: Optional[dict] = None) -> dict:
     """
     Принять файл в хостинг: проверить, выбрать версию, скопировать, обновить карточку.
+    source_meta: для ручной загрузки — {"source_created", "source_modified"};
+    None — снять даты исходного файла с диска (автоподхват).
     Бросает ValueError с понятным текстом при ошибке.
     """
     source_path = os.path.abspath(source_path)
     if not os.path.isfile(source_path):
         raise ValueError("source file not found")
-    ext = os.path.splitext(source_path)[1].lstrip(".").lower()
-    if ext not in ("hex", "bin"):
-        raise ValueError("only .hex or .bin files are allowed")
+    ext = _target_ext(os.path.splitext(source_path)[1])
+    if ext is None:
+        raise ValueError("only .hex, .bin or .binary files are allowed")
+
+    if source_meta is None:
+        try:
+            src_st = os.stat(source_path)
+        except OSError:
+            raise ValueError("source file not found")
+        source_created = _ts_to_iso(_file_created_ts(src_st))
+        source_modified = _ts_to_iso(src_st.st_mtime)
+    else:
+        source_created = str(source_meta.get("source_created") or "")
+        source_modified = str(source_meta.get("source_modified") or "")
 
     with _TARGET_LOCK:
         card = _read_card(_target_card_path(chip, project))
@@ -2889,6 +2963,14 @@ def add_target_file(chip: str, project: str, source_path: str,
                 pass
             raise
 
+        ingested_at = datetime.now(timezone.utc).isoformat()
+        files_meta = dict(card.get("files_meta") or {})
+        files_meta[filename] = {
+            "source_created": source_created,
+            "source_modified": source_modified,
+            "ingested_at": ingested_at,
+        }
+        card["files_meta"] = files_meta
         card["version"] = version
         _save_card(card)
 
@@ -2904,6 +2986,9 @@ def add_target_file(chip: str, project: str, source_path: str,
         "path": os.path.abspath(dest),
         "size": os.path.getsize(dest),
         "md5": md5,
+        "source_created": source_created,
+        "source_modified": source_modified,
+        "ingested_at": ingested_at,
     }
 
 
@@ -2926,6 +3011,10 @@ def delete_target_file(chip: str, project: str, filename: str) -> bool:
                 removed = True
         if not removed:
             raise ValueError("file not found")
+        files_meta = dict(card.get("files_meta") or {})
+        if files_meta.pop(filename, None) is not None:
+            card["files_meta"] = files_meta
+            _save_card(card)
     _emit_target_event("target_file_deleted", f"Target firmware {filename} deleted", card, filename)
     return True
 
@@ -2937,8 +3026,13 @@ def set_target_ingest(chip: str, project: str, enabled: bool, path: str) -> dict
         if card is None:
             raise ValueError("project not found")
         normalized_path = os.path.abspath(path.strip()) if path and path.strip() else ""
-        if enabled and not normalized_path:
-            raise ValueError("path is required when auto ingest is enabled")
+        if enabled:
+            if not normalized_path:
+                raise ValueError("path is required when auto ingest is enabled")
+            if os.path.isdir(normalized_path):
+                raise ValueError("path must point to a file")
+            if _target_ext(os.path.splitext(normalized_path)[1]) is None:
+                raise ValueError("only .hex, .bin or .binary files are allowed")
         card["auto_ingest"] = {"enabled": bool(enabled), "path": normalized_path}
         _save_card(card)
     _TARGET_INGEST_SNAPSHOT.pop((chip, project), None)
@@ -3115,6 +3209,10 @@ def rename_target_project(chip: str, project: str, new_project: str) -> dict:
 
         new_card = dict(card)
         new_card["project"] = new_project
+        files_meta = {}
+        for old_name, meta in (card.get("files_meta") or {}).items():
+            files_meta[filename_map.get(old_name, old_name)] = meta
+        new_card["files_meta"] = files_meta
         _save_card(new_card)
         os.remove(old_card_path)
 
@@ -3241,40 +3339,8 @@ def delete_target_project(chip: str, project: str) -> dict:
 _TARGET_INGEST_STATUS = {}
 
 
-def _target_ingest_candidate(path: str) -> Optional[str]:
-    """Самый свежий .hex/.bin в папке (по mtime, затем .bin, затем имени)."""
-    if not os.path.isdir(path):
-        return None
-    candidates = []
-    try:
-        for name in os.listdir(path):
-            full = os.path.join(path, name)
-            if not os.path.isfile(full):
-                continue
-            if os.path.splitext(name)[1].lower() not in (".hex", ".bin"):
-                continue
-            try:
-                st = os.stat(full)
-            except OSError:
-                continue
-            candidates.append((st.st_mtime, name, full, st.st_size))
-    except OSError:
-        return None
-    if not candidates:
-        return None
-    # При равном mtime предпочитаем .bin: RP2040 (submodule_rpico) принимает только его,
-    # а ISP/SWD поддерживают оба формата.
-    def _sort_key(item):
-        mtime, name, _full, _size = item
-        ext_rank = 0 if os.path.splitext(name)[1].lower() == ".bin" else 1
-        return (mtime, -ext_rank, name)
-
-    candidates.sort(key=_sort_key, reverse=True)
-    return candidates[0][2]
-
-
 def target_ingest_once():
-    """Один проход автоподхвата (выделен для тестов)."""
+    """Один проход автоподхвата конкретных файлов (выделен для тестов)."""
     for card in get_target_projects():
         key = (card["chip"], card["project"])
         auto = card.get("auto_ingest", {})
@@ -3295,15 +3361,24 @@ def target_ingest_once():
             _TARGET_INGEST_STATUS[key] = status
             continue
 
-        candidate = _target_ingest_candidate(path)
-        if not candidate:
+        if not os.path.exists(path):
             _TARGET_INGEST_SNAPSHOT.pop(key, None)
-            status["error"] = "no .hex/.bin files"
+            status["error"] = "file not found"
+            _TARGET_INGEST_STATUS[key] = status
+            continue
+        if not os.path.isfile(path):
+            _TARGET_INGEST_SNAPSHOT.pop(key, None)
+            status["error"] = "not a file"
+            _TARGET_INGEST_STATUS[key] = status
+            continue
+        if _target_ext(os.path.splitext(path)[1]) is None:
+            _TARGET_INGEST_SNAPSHOT.pop(key, None)
+            status["error"] = "unsupported file type"
             _TARGET_INGEST_STATUS[key] = status
             continue
 
         try:
-            st = os.stat(candidate)
+            st = os.stat(path)
         except OSError as e:
             _TARGET_INGEST_SNAPSHOT.pop(key, None)
             status["error"] = str(e)
@@ -3311,17 +3386,17 @@ def target_ingest_once():
             continue
 
         age = time.time() - st.st_mtime
-        fingerprint = (st.st_size, st.st_mtime)
+        fingerprint = (int(st.st_size), int(st.st_mtime_ns), _file_created_ns(st))
         previous = _TARGET_INGEST_SNAPSHOT.get(key)
         _TARGET_INGEST_SNAPSHOT[key] = fingerprint
-        status["last_file"] = os.path.basename(candidate)
+        status["last_file"] = os.path.basename(path)
         if age < TARGET_INGEST_MIN_AGE_S or previous is None or previous != fingerprint:
             status["error"] = "waiting for stable file"
             _TARGET_INGEST_STATUS[key] = status
             continue
         status["stable"] = True
 
-        md5 = calculate_md5(candidate)
+        md5 = calculate_md5(path)
         latest = latest_target_firmware(card["chip"], card["project"])
         if latest and latest.get("md5") and md5 and latest["md5"] == md5:
             status["last_file"] = latest["filename"]
@@ -3329,7 +3404,7 @@ def target_ingest_once():
             continue
 
         try:
-            rec = add_target_file(card["chip"], card["project"], candidate, auto=True)
+            rec = add_target_file(card["chip"], card["project"], path, auto=True)
             status["last_file"] = rec["filename"]
             status["error"] = ""
         except Exception as e:
@@ -3810,14 +3885,25 @@ def api_target_firmwares_upload():
         upload = request.files["file"]
         if not upload or not upload.filename:
             return jsonify({"success": False, "error": "empty file"}), 400
-        ext = os.path.splitext(upload.filename)[1].lstrip(".").lower()
-        if ext not in ("hex", "bin"):
-            return jsonify({"success": False, "error": "only .hex or .bin allowed"}), 400
+        ext = _target_ext(os.path.splitext(upload.filename)[1])
+        if ext is None:
+            return jsonify({"success": False, "error": "only .hex, .bin or .binary allowed"}), 400
         card = find_target_project(chip, project)
         if card is None:
             return jsonify({"success": False, "error": "project not found"}), 404
         chip = card["chip"]
         project = card["project"]
+
+        source_created = ""
+        source_modified = ""
+        raw_last_modified = (request.form.get("last_modified") or "").strip()
+        if raw_last_modified:
+            try:
+                last_modified_ms = float(raw_last_modified)
+                if last_modified_ms > 0:
+                    source_modified = _ts_to_iso(last_modified_ms / 1000.0)
+            except (TypeError, ValueError):
+                source_modified = ""
 
         import tempfile
         tmp_fd, tmp_path = tempfile.mkstemp(prefix="upload_target_", suffix=f".{ext}")
@@ -3825,7 +3911,10 @@ def api_target_firmwares_upload():
         upload.save(tmp_path)
         if os.path.getsize(tmp_path) == 0:
             return jsonify({"success": False, "error": "empty file"}), 400
-        rec = add_target_file(chip, project, tmp_path, version_override=version)
+        rec = add_target_file(
+            chip, project, tmp_path, version_override=version,
+            source_meta={"source_created": source_created,
+                         "source_modified": source_modified})
         return jsonify({"success": True, "file": rec,
                         "files": target_files_for_project(chip, project)})
     except ValueError as e:

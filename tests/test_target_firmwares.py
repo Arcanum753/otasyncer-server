@@ -184,43 +184,6 @@ def test_manifest_and_report_ignore_chip_case(target_env):
     assert log["events"][1]["version"] == rec["version"]
 
 
-def test_target_ingest_candidate_and_md5_skip(target_env):
-    app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
-    old = os.path.join(target_env, "old.hex")
-    new = os.path.join(target_env, "new.hex")
-    _write_hex(old, ":00000001FF\n")
-    _write_hex(new, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
-
-    # make old newer than new
-    os.utime(old, (1, 1))
-    os.utime(new, (2, 2))
-    assert app._target_ingest_candidate(target_env) == new
-
-    rec = app.add_target_file("ATmega328P", "MyAVRProj", new)
-    latest = app.latest_target_firmware("ATmega328P", "MyAVRProj")
-    assert latest["md5"] == rec["md5"]
-    # Тот же MD5 не должен создавать новую версию (это проверяет worker).
-    assert latest["md5"] == app.calculate_md5(new)
-
-
-def test_target_ingest_candidate_prefers_bin_on_equal_mtime(target_env):
-    """При равном mtime выбирается .bin (RP2040 принимает только его)."""
-    hex_path = os.path.join(target_env, "pair.hex")
-    bin_path = os.path.join(target_env, "pair.bin")
-    _write_hex(hex_path, ":00000001FF\n")
-    with open(bin_path, "wb") as f:
-        f.write(b"\x01\x02\x03\x04")
-
-    stamp = 1000
-    os.utime(hex_path, (stamp, stamp))
-    os.utime(bin_path, (stamp, stamp))
-    assert app._target_ingest_candidate(target_env) == bin_path
-
-    # Более свежий .hex по-прежнему важнее старого .bin.
-    os.utime(hex_path, (stamp + 10, stamp + 10))
-    assert app._target_ingest_candidate(target_env) == hex_path
-
-
 def test_cleanup_preserves_target_policy(target_env):
     from datetime import datetime, timedelta, timezone
     mac = "58:2A:BD:00:00:02"
@@ -241,14 +204,17 @@ def test_cleanup_preserves_target_policy(target_env):
 def test_auto_ingest_waits_for_stable_file(target_env):
     import time
     app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
-    app.set_target_ingest("ATmega328P", "MyAVRProj", True, target_env)
     src = os.path.join(target_env, "build.hex")
     _write_hex(src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
     past = time.time() - 5
     os.utime(src, (past, past))
+    app.set_target_ingest("ATmega328P", "MyAVRProj", True, src)
 
     app.target_ingest_once()
     assert app.target_files_for_project("ATmega328P", "MyAVRProj") == []
+    status = app._TARGET_INGEST_STATUS[("ATmega328P", "MyAVRProj")]
+    assert status["error"] == "waiting for stable file"
+    assert status["last_file"] == "build.hex"
 
     app.target_ingest_once()
     files = app.target_files_for_project("ATmega328P", "MyAVRProj")
@@ -258,6 +224,159 @@ def test_auto_ingest_waits_for_stable_file(target_env):
     # Тот же MD5 на следующем проходе не создаёт новую версию.
     app.target_ingest_once()
     assert len(app.target_files_for_project("ATmega328P", "MyAVRProj")) == 1
+
+
+def test_auto_ingest_watches_single_file_dates_and_changes(target_env):
+    import time
+    app.create_target_project("ATmega328P", "WatchProj", "1.0.0")
+    src = os.path.join(target_env, "watch.hex")
+    _write_hex(src, ":00000001FF\n")
+    past = time.time() - 5
+    os.utime(src, (past, past))
+    app.set_target_ingest("ATmega328P", "WatchProj", True, src)
+    key = ("ATmega328P", "WatchProj")
+
+    app.target_ingest_once()
+    app.target_ingest_once()
+    files = app.target_files_for_project("ATmega328P", "WatchProj")
+    assert len(files) == 1
+    rec = files[0]
+    assert rec["source_created"] and rec["source_modified"] and rec["ingested_at"]
+    st = os.stat(src)
+    assert app._TARGET_INGEST_SNAPSHOT[key] == (
+        st.st_size, st.st_mtime_ns, app._file_created_ns(st))
+
+    # Даты сохраняются в карточке и отдаются в API.
+    card = app.find_target_project("ATmega328P", "WatchProj")
+    assert rec["filename"] in card["files_meta"]
+    client = app.app.test_client()
+    api_card = client.get("/api/target-firmwares").get_json()["cards"][0]
+    api_file = api_card["files"][0]
+    assert api_file["source_created"] == rec["source_created"]
+    assert api_file["source_modified"] == rec["source_modified"]
+    assert api_file["ingested_at"] == rec["ingested_at"]
+
+    # Изменение размера/mtime запускает новый цикл стабильности и новую версию.
+    _write_hex(src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
+    os.utime(src, (past + 1, past + 1))
+    app.target_ingest_once()
+    assert len(app.target_files_for_project("ATmega328P", "WatchProj")) == 1
+    assert app._TARGET_INGEST_STATUS[key]["error"] == "waiting for stable file"
+    app.target_ingest_once()
+    files = app.target_files_for_project("ATmega328P", "WatchProj")
+    assert [f["version"] for f in files] == ["1.0.2", "1.0.1"]
+
+    # Изменилась только дата правки, содержимое то же — MD5-дубликат пропускается.
+    os.utime(src, (past + 2, past + 2))
+    app.target_ingest_once()
+    app.target_ingest_once()
+    assert len(app.target_files_for_project("ATmega328P", "WatchProj")) == 2
+
+
+def test_auto_ingest_rejects_directory_bad_ext_and_missing_file(target_env):
+    app.create_target_project("ATmega328P", "CheckProj", "1.0.0")
+    with pytest.raises(ValueError, match="point to a file"):
+        app.set_target_ingest("ATmega328P", "CheckProj", True, target_env)
+    bad = os.path.join(target_env, "source.txt")
+    _write_hex(bad, "text")
+    with pytest.raises(ValueError, match="only \\.hex, \\.bin or \\.binary"):
+        app.set_target_ingest("ATmega328P", "CheckProj", True, bad)
+
+    missing = os.path.join(target_env, "missing.hex")
+    app.set_target_ingest("ATmega328P", "CheckProj", True, missing)
+    app.target_ingest_once()
+    assert app._TARGET_INGEST_STATUS[("ATmega328P", "CheckProj")]["error"] == "file not found"
+
+    # Старый путь-папка в карточке даёт ошибку в статусе, а не молчаливое сканирование.
+    app.set_target_ingest("ATmega328P", "CheckProj", False, "")
+    card = app.find_target_project("ATmega328P", "CheckProj")
+    card["auto_ingest"] = {"enabled": True, "path": target_env}
+    app._save_card(card)
+    app.target_ingest_once()
+    assert app._TARGET_INGEST_STATUS[("ATmega328P", "CheckProj")]["error"] == "not a file"
+
+
+def test_binary_source_ingested_and_uploaded_as_bin(target_env):
+    import time
+    from io import BytesIO
+    app.create_target_project("ATmega328P", "BinProj", "1.0.0")
+    src = os.path.join(target_env, "fw.binary")
+    payload = b"\x01\x02\x03\x04\x05"
+    with open(src, "wb") as f:
+        f.write(payload)
+    past = time.time() - 5
+    os.utime(src, (past, past))
+    app.set_target_ingest("ATmega328P", "BinProj", True, src)
+
+    app.target_ingest_once()
+    app.target_ingest_once()
+    files = app.target_files_for_project("ATmega328P", "BinProj")
+    assert len(files) == 1
+    assert files[0]["filename"] == "ATmega328P-BinProj-1.0.1.bin"
+    assert files[0]["ext"] == "bin"
+    assert os.path.isfile(os.path.join(target_env, files[0]["filename"]))
+    assert not os.path.exists(os.path.join(target_env, "ATmega328P-BinProj-1.0.1.binary"))
+
+    client = app.app.test_client()
+    r = client.get("/firmware/ATmega328P-BinProj-1.0.1.bin")
+    assert r.status_code == 200 and r.data == payload
+    r.close()
+
+    r = client.post("/api/target-firmwares/upload", data={
+        "chip": "ATmega328P",
+        "project": "BinProj",
+        "last_modified": "1700000000000",
+        "file": (BytesIO(b"\xAA\xBB\xCC"), "manual.binary"),
+    }, content_type="multipart/form-data")
+    assert r.status_code == 200, (r.status_code, r.data)
+    data = r.get_json()
+    assert data["success"] is True
+    rec = data["file"]
+    assert rec["version"] == "1.0.2"
+    assert rec["filename"] == "ATmega328P-BinProj-1.0.2.bin"
+    assert rec["source_created"] == ""
+    assert rec["source_modified"] == app._ts_to_iso(1700000000)
+    assert rec["ingested_at"]
+    assert os.path.isfile(os.path.join(target_env, rec["filename"]))
+
+
+def test_file_dates_fallback_rename_and_delete(target_env):
+    app.create_target_project("ATmega328P", "DatesProj", "1.0.0")
+    src = os.path.join(target_env, "source.hex")
+    _write_hex(src)
+    rec = app.add_target_file("ATmega328P", "DatesProj", src)
+
+    # Legacy-файл без files_meta: fallback ingested_at из mtime, даты исходника пустые.
+    card = app.find_target_project("ATmega328P", "DatesProj")
+    card["files_meta"] = {}
+    app._save_card(card)
+    files = app.target_files_for_project("ATmega328P", "DatesProj")
+    assert files[0]["source_created"] == ""
+    assert files[0]["source_modified"] == ""
+    assert files[0]["ingested_at"] != ""
+
+    # Переименование переносит метаданные на новое имя файла.
+    card["files_meta"] = {
+        rec["filename"]: {
+            "source_created": "2026-01-01T00:00:00+00:00",
+            "source_modified": "2026-01-02T00:00:00+00:00",
+            "ingested_at": "2026-01-03T00:00:00+00:00",
+        }
+    }
+    app._save_card(card)
+    result = app.rename_target_project("ATmega328P", "DatesProj", "DtsRen")
+    new_name = "ATmega328P-DtsRen-1.0.1.hex"
+    assert new_name in result["card"]["files_meta"]
+    assert rec["filename"] not in result["card"]["files_meta"]
+    renamed = app.target_files_for_project("ATmega328P", "DtsRen")[0]
+    assert renamed["source_created"] == "2026-01-01T00:00:00+00:00"
+    assert renamed["source_modified"] == "2026-01-02T00:00:00+00:00"
+    assert renamed["ingested_at"] == "2026-01-03T00:00:00+00:00"
+
+    # Удаление файла убирает его метаданные.
+    app.delete_target_file("ATmega328P", "DtsRen", new_name)
+    renamed_card = app.find_target_project("ATmega328P", "DtsRen")
+    assert new_name not in renamed_card["files_meta"]
 
 
 def test_report_events_and_log_file(target_env):
@@ -407,11 +526,11 @@ def test_pause_freezes_manifest_and_ingest(target_env):
     assert r.get_json()["has_file"] is False
 
     # Автоподхват на паузе пропускает карточку со статусом paused.
-    app.set_target_ingest("ATmega328P", "PauseProj", True, target_env)
     ingest_src = os.path.join(target_env, "build_paused.hex")
     _write_hex(ingest_src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
     past = 1
     os.utime(ingest_src, (past, past))
+    app.set_target_ingest("ATmega328P", "PauseProj", True, ingest_src)
     app.target_ingest_once()
     status = app._TARGET_INGEST_STATUS[("ATmega328P", "PauseProj")]
     assert status["error"] == "paused"

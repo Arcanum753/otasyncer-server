@@ -50,7 +50,9 @@
         .tf-latest-multi summary { cursor: pointer; color: #247; font-weight: bold; }
         .tf-files { margin: 8px 0; }
         .tf-files-title { font-size: 12px; font-weight: bold; color: #444; margin-bottom: 3px; }
-        .tf-file-row { display: flex; gap: 6px; align-items: center; padding: 3px 0; border-top: 1px solid #eee; font-size: 12px; }
+        .tf-file-item { border-top: 1px solid #eee; padding: 3px 0; }
+        .tf-file-row { display: flex; gap: 6px; align-items: center; font-size: 12px; }
+        .tf-file-dates { color: #777; font-size: 11px; margin-top: 2px; }
         .tf-file-row a { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .tf-file-size { color: #666; white-space: nowrap; }
         .tf-file-del { margin-left: auto; border: 1px solid #d99; background: #fff; color: #b00020; border-radius: 4px; cursor: pointer; padding: 0 6px; font-weight: bold; line-height: 18px; }
@@ -85,6 +87,7 @@
     <p style="text-align:center; font-size:13px; color:#666; margin-bottom:10px;">
         Карточки проектов для прошивок целевых МК. Файл переименовывается в
         <span class="tf-mono">{chip}-{project}-{version}.{hex|bin}</span>, имя не длиннее 30 символов.
+        Исходный <span class="tf-mono">.binary</span> сохраняется и раздаётся как <span class="tf-mono">.bin</span>.
     </p>
 
     <div class="tf-wrap">
@@ -200,19 +203,34 @@
         return html;
     }
 
+    function fmtDateCell(iso) {
+        return iso ? escapeHtml(fmtWhen(iso)) : '—';
+    }
+
+    function renderFileDates(f) {
+        return '<div class="tf-file-dates">' +
+            '<span title="' + escapeHtml(f.source_created || '') + '">Создан: ' +
+            fmtDateCell(f.source_created) + '</span> · ' +
+            '<span title="' + escapeHtml(f.source_modified || '') + '">Изменён: ' +
+            fmtDateCell(f.source_modified) + '</span> · ' +
+            '<span title="' + escapeHtml(f.ingested_at || '') + '">Подхвачен: ' +
+            fmtDateCell(f.ingested_at) + '</span></div>';
+    }
+
     function renderFiles(card, idx) {
         let html = '<div class="tf-files"><div class="tf-files-title">Файлы / версии</div>';
         if (!card.files || !card.files.length) {
             html += '<div class="tf-empty">Нет загруженных версий</div>';
         } else {
             card.files.forEach((f, fi) => {
-                html += '<div class="tf-file-row">' +
+                html += '<div class="tf-file-item"><div class="tf-file-row">' +
                     '<a class="tf-mono" href="/firmware/' + encodeURIComponent(f.filename) + '" title="' +
                     escapeHtml(f.filename) + '">' + escapeHtml(f.filename) + '</a>' +
                     '<span class="tf-badge">v' + escapeHtml(f.version) + '</span>' +
                     '<span class="tf-file-size">' + fmtBytes(f.size) + '</span>' +
                     '<button class="tf-file-del" data-delete="' + idx + '" data-file-index="' + fi +
-                    '" title="Удалить файл">×</button></div>';
+                    '" title="Удалить файл">×</button></div>' +
+                    renderFileDates(f) + '</div>';
             });
         }
         return html + '</div>';
@@ -222,8 +240,8 @@
         const active = getActiveTab(card) === 'work';
         let html = '<div class="tf-pane' + (active ? ' active' : '') + '" data-pane="work">';
         html += '<label class="tf-drop" data-drop="' + idx + '">' +
-            'Перетащите .hex/.bin сюда или <b>выберите файл</b>' +
-            '<input type="file" class="tf-file-input" accept=".hex,.bin" data-file="' + idx + '"></label>';
+            'Перетащите .hex/.bin/.binary сюда или <b>выберите файл</b>' +
+            '<input type="file" class="tf-file-input" accept=".hex,.bin,.binary" data-file="' + idx + '"></label>';
         html += renderLatestDevices(card);
         html += renderFiles(card, idx);
         if (card.log_url) {
@@ -240,10 +258,10 @@
         let html = '<div class="tf-pane' + (active ? ' active' : '') + '" data-pane="settings">';
         html += '<div class="tf-row">' +
             '<label><input type="checkbox" data-ingest-enabled="' + idx + '"' +
-            (auto.enabled ? ' checked' : '') + '> Отслеживать папку (Auto-ingest)</label></div>';
+            (auto.enabled ? ' checked' : '') + '> Отслеживать файл (Auto-ingest)</label></div>';
         html += '<div class="tf-row">' +
             '<input type="text" data-ingest-path="' + idx + '" value="' +
-            escapeHtml(auto.path || '') + '" placeholder="Папка автоподхвата">' +
+            escapeHtml(auto.path || '') + '" placeholder="Путь к файлу прошивки (.hex/.bin/.binary)">' +
             '<button class="button" data-ingest-save="' + idx + '">Сохранить</button></div>';
         html += '<div class="tf-status">' +
             escapeHtml(status.last_check ? ('last check: ' + fmtWhen(status.last_check)) : 'нет данных') +
@@ -374,6 +392,9 @@
         fd.append('chip', card.chip);
         fd.append('project', card.project);
         if (version) fd.append('version', version);
+        if (typeof file.lastModified === 'number' && file.lastModified > 0) {
+            fd.append('last_modified', String(file.lastModified));
+        }
         fd.append('file', file);
         setCardStatus(card, 'Uploading ' + file.name + '...', false);
         fetch('/api/target-firmwares/upload', {method: 'POST', body: fd})

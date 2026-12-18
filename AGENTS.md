@@ -83,7 +83,11 @@ python app.py
 
 Карточки проектов хранятся **по одной на файл** в `target_projects/`:
 `<chip>-<project>.json` (поля `chip`, `project`, `version`, `paused`,
-`auto_ingest{enabled,path}`).
+`auto_ingest{enabled,path}`, `files_meta`). `auto_ingest.path` — путь к конкретному
+файлу (не папке). `files_meta[filename]` хранит `source_created`, `source_modified`
+и `ingested_at` (ISO UTC) для каждого hosted-файла; в API карточек эти даты
+отдаются вместе с файлом (для старых файлов без `files_meta`: даты исходника
+пустые, `ingested_at` = mtime hosted-файла).
 Рядом лежит лог `<chip>-<project>.log.json` с последними событиями устройства
 (`downloaded`, `flashed` с `ok`/`error`), ограничение — 200 событий на карточку.
 Пауза карточки (`POST /api/target-firmwares/pause` с `{"chip","project","paused"}`)
@@ -96,10 +100,14 @@ python app.py
 однократно переносится в файлы и удаляется из `config.json`.
 
 Файлы прошивок лежат в первом `firmware_dirs` и имеют имя
-`{chip}-{project}-{version}.{hex|bin}` (≤30 символов). Версии числовые точечные,
+`{chip}-{project}-{version}.{hex|bin}` (≤30 символов). Исходные файлы `.hex`,
+`.bin` и `.binary` принимаются ручной загрузкой и автоподхватом; `.binary`
+сохраняется и раздаётся как `.bin`. Версии числовые точечные,
 автоинкремент последнего сегмента с сохранением ведущих нулей (`0.00` → `0.01`,
 `1.0.09` → `1.0.10`); удаление файла не уменьшает счётчик. Ручная загрузка
-и автоподхват используют общий `add_target_file`.
+и автоподхват используют общий `add_target_file`. Для ручной загрузки
+`source_modified` берётся из `lastModified` браузера (form-поле `last_modified`),
+`source_created` пустой, `ingested_at` — время приёма на сервере.
 
 Имена: `chip` — `[A-Za-z0-9_]`, `project` — `[A-Za-z0-9_-]` (1..16 символов);
 пробелы и прочие символы в UI-полях удаляются при вводе, API отклоняет их с ошибкой.
@@ -126,20 +134,20 @@ python app.py
 `/devices` оно отображается колонкой `Target Prog` (`lastTargetProg`, подмешивается в
 `display_format.json` в памяти при загрузке, если её там нет).
 
-Автоподхват (`target_ingest`) — daemon-поток: для включённых карточек берёт самый свежий
-`.hex/.bin` из папки, ждёт стабильности `(size, mtime)` между двумя проверками и возраст
-`mtime >= 1.5 s`, затем сравнивает MD5 с последней hosted-версией; совпадение — пропуск.
-Сохранение настроек (`POST /api/target-firmwares/ingest`) сбрасывает снимок/статус карточки
-и будит поток немедленно (не ждёт `poll_interval_s`). Тесты: `tests/test_target_firmwares.py`.
+Автоподхват (`target_ingest`) — daemon-поток: для включённых карточек следит за
+конкретным файлом `auto_ingest.path` (`.hex/.bin/.binary`), сравнивает отпечаток
+`(size, mtime_ns, created_ns)` (created: `st_birthtime`, иначе `st_ctime`; на Windows
+это дата создания), ждёт стабильности отпечатка между двумя проверками и возраст
+`mtime >= 2.0 s`, затем сравнивает MD5 с последней hosted-версией; совпадение — пропуск.
+Путь-папка или неподдерживаемое расширение дают ошибку в статусе (`not a file`,
+`unsupported file type`), отсутствующий файл — `file not found`. Сохранение настроек
+(`POST /api/target-firmwares/ingest`) валидирует путь при включении и сбрасывает
+снимок/статус карточки, будит поток немедленно (не ждёт `poll_interval_s`).
+Тесты: `tests/test_target_firmwares.py`.
 
 Известные проблемы и результаты HIL (2026-12-15):
-- **Исправлено:** при наличии в папке автоподхвата `.hex` и `.bin` с одинаковым `mtime`
-  выбирался `.hex` (сортировка по имени); для `RP2040` (`submodule_rpico` принимает только
-  `.bin`) это давало непригодный файл. `_target_ingest_candidate()` сортирует по
-  `(mtime, приоритет расширения, имя)`: при равном `mtime` предпочитается `.bin`, более
-  свежий `.hex` по-прежнему важнее старого `.bin`. Покрыто
-  `test_target_ingest_candidate_prefers_bin_on_equal_mtime`; HIL: папка с `pair.hex` и
-  `pair.bin` с одинаковым `mtime` → карточка получила `TieChip-TiePrj-2.bin`.
+- **Устарело:** выбор самого свежего файла в папке (`_target_ingest_candidate`,
+  приоритет `.bin` при равном `mtime`) заменён слежением за конкретным файлом.
 - **Исправлено (клиент):** успешные `flashed`-события не приходили из-за клиентского дефекта
   (пустой `filename` в payload → `400`). После фикса `module_progclient` сервер принимает
   `flashed ok=true` с корректным `filename` (`200`).
@@ -206,7 +214,7 @@ FS-обновление с сохранением настроек: `POST /api/d
 - `GET /firmware/<filename>` — скачивание бинарника
 - `POST /upload`, `POST /delete/<filename>` — загрузка/удаление файлов прошивок
 - `GET /target-firmwares` + `/api/target-firmwares/*` — карточки `(chip, project)`,
-  загрузка `.hex/.bin`, версии, автоподхват и лог устройства
+  загрузка `.hex/.bin/.binary` (`.binary` → `.bin`), версии, даты файлов, автоподхват и лог устройства
 - `POST /api/target-firmwares/report` — событие `downloaded`/`flashed` от `module_progclient`
   (обновляет `lastTargetProg` устройства)
 - `POST /api/target-firmwares/pause` — пауза/возобновление карточки (`{"chip","project","paused"}`)
