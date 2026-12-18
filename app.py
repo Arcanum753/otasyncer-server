@@ -834,6 +834,16 @@ def _file_created_ts(st) -> float:
     return _file_created_ns(st) / 1_000_000_000
 
 
+def _target_ingest_fingerprint(path: str):
+    """Отпечаток файла для автоподхвата: размер, mtime_ns, дата создания."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None, 0.0
+    fingerprint = (int(st.st_size), int(st.st_mtime_ns), _file_created_ns(st))
+    return fingerprint, st.st_mtime
+
+
 def build_target_filename(chip: str, project: str, version: str, ext: str) -> str:
     """Имя hosted-файла: {chip}-{project}-{version}.{ext}."""
     ext = ext.lstrip(".").lower()
@@ -3033,10 +3043,23 @@ def set_target_ingest(chip: str, project: str, enabled: bool, path: str) -> dict
                 raise ValueError("path must point to a file")
             if _target_ext(os.path.splitext(normalized_path)[1]) is None:
                 raise ValueError("only .hex, .bin or .binary files are allowed")
+            if not os.path.isfile(normalized_path):
+                raise ValueError("file not found")
         card["auto_ingest"] = {"enabled": bool(enabled), "path": normalized_path}
         _save_card(card)
-    _TARGET_INGEST_SNAPSHOT.pop((chip, project), None)
-    _TARGET_INGEST_STATUS.pop((chip, project), None)
+        key = (card["chip"], card["project"])
+    # Для уже устоявшегося файла заполняем снимок сразу, чтобы воркер
+    # подхватил его на первом же проходе после пробуждения.
+    snapshot = None
+    if enabled:
+        fingerprint, mtime = _target_ingest_fingerprint(normalized_path)
+        if fingerprint is not None and (time.time() - mtime) >= TARGET_INGEST_MIN_AGE_S:
+            snapshot = fingerprint
+    if snapshot is not None:
+        _TARGET_INGEST_SNAPSHOT[key] = snapshot
+    else:
+        _TARGET_INGEST_SNAPSHOT.pop(key, None)
+    _TARGET_INGEST_STATUS.pop(key, None)
     _TARGET_INGEST_WAKEUP.set()
     _emit_target_event("target_ingest_changed",
                        f"Auto ingest {'enabled' if enabled else 'disabled'} {chip}/{project}", card)
@@ -3377,16 +3400,14 @@ def target_ingest_once():
             _TARGET_INGEST_STATUS[key] = status
             continue
 
-        try:
-            st = os.stat(path)
-        except OSError as e:
+        fingerprint, mtime = _target_ingest_fingerprint(path)
+        if fingerprint is None:
             _TARGET_INGEST_SNAPSHOT.pop(key, None)
-            status["error"] = str(e)
+            status["error"] = "file not found"
             _TARGET_INGEST_STATUS[key] = status
             continue
 
-        age = time.time() - st.st_mtime
-        fingerprint = (int(st.st_size), int(st.st_mtime_ns), _file_created_ns(st))
+        age = time.time() - mtime
         previous = _TARGET_INGEST_SNAPSHOT.get(key)
         _TARGET_INGEST_SNAPSHOT[key] = fingerprint
         status["last_file"] = os.path.basename(path)
@@ -3972,6 +3993,19 @@ def api_target_firmwares_ingest():
         return jsonify({"success": True, "card": card})
     except ValueError as e:
         return jsonify({"success": False, "error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route('/api/target-firmwares/pick-file', methods=['POST'])
+def api_target_firmwares_pick_file():
+    """Открыть системный файловый диалог сервера и вернуть выбранный путь."""
+    try:
+        data = request.get_json(force=True, silent=True) or {}
+        path = _browse_file_dialog(str(data.get("path") or ""))
+        if path:
+            return jsonify({"success": True, "path": path})
+        return jsonify({"success": False, "error": "No file selected."})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
@@ -4741,6 +4775,40 @@ def browse_folder():
         return jsonify({"success": False, "error": "No folder selected."})
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
+
+
+def _browse_file_dialog(initial_path: str = ""):
+    """Open system file picker dialog for firmware files."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes('-topmost', True)
+        initial_dir = ""
+        if initial_path:
+            candidate = os.path.abspath(initial_path.strip())
+            if os.path.isfile(candidate):
+                initial_dir = os.path.dirname(candidate)
+            elif os.path.isdir(candidate):
+                initial_dir = candidate
+        kwargs = {
+            "title": "Select Firmware File",
+            "filetypes": [
+                ("Firmware files", "*.hex *.bin *.binary"),
+                ("All files", "*.*"),
+            ],
+        }
+        if initial_dir and os.path.isdir(initial_dir):
+            kwargs["initialdir"] = initial_dir
+        path = filedialog.askopenfilename(**kwargs)
+        root.destroy()
+        if path:
+            return os.path.normpath(path)
+        return None
+    except Exception as e:
+        print(f"tkinter file dialog failed: {e}")
+    return None
 
 
 # ============================================================

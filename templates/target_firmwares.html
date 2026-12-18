@@ -113,6 +113,8 @@
     const cardStatus = new Map();
     const VIEW_STORAGE_KEY = 'targetFirmwaresView';
     let viewMode = 'grid';
+    let refreshInFlight = false;
+    let pendingIngest = 0;
 
     function escapeHtml(text) {
         return String(text == null ? '' : text)
@@ -251,6 +253,71 @@
         return html + '</div>';
     }
 
+    function ingestStatusText(status) {
+        status = status || {};
+        let text = status.last_check ? ('last check: ' + fmtWhen(status.last_check)) : 'нет данных';
+        if (status.last_file) text += ' · файл: ' + status.last_file;
+        if (status.error) text += ' — ' + status.error;
+        return text;
+    }
+
+    function updateIngestStatuses() {
+        cardsData.forEach((card, idx) => {
+            const el = document.getElementById('ingest-status-' + idx);
+            if (el) el.textContent = ingestStatusText(card.ingest_status);
+        });
+    }
+
+    function captureDrafts() {
+        const drafts = new Map();
+        document.querySelectorAll('[data-ingest-path]').forEach(el => {
+            drafts.set('ingest-path:' + el.getAttribute('data-ingest-path'), el.value);
+        });
+        document.querySelectorAll('[data-version]').forEach(el => {
+            drafts.set('version:' + el.getAttribute('data-version'), el.value);
+        });
+        document.querySelectorAll('[data-rename-input]').forEach(el => {
+            drafts.set('rename:' + el.getAttribute('data-rename-input'), el.value);
+        });
+        return drafts;
+    }
+
+    function restoreDrafts(drafts) {
+        if (!drafts || !drafts.size) return;
+        document.querySelectorAll('[data-ingest-path]').forEach(el => {
+            const val = drafts.get('ingest-path:' + el.getAttribute('data-ingest-path'));
+            if (val !== undefined) el.value = val;
+        });
+        document.querySelectorAll('[data-version]').forEach(el => {
+            const val = drafts.get('version:' + el.getAttribute('data-version'));
+            if (val !== undefined) el.value = val;
+        });
+        document.querySelectorAll('[data-rename-input]').forEach(el => {
+            const val = drafts.get('rename:' + el.getAttribute('data-rename-input'));
+            if (val !== undefined) el.value = val;
+        });
+    }
+
+    function renderSignature(cards) {
+        return JSON.stringify((cards || []).map(c => ({
+            chip: c.chip,
+            project: c.project,
+            version: c.version,
+            paused: !!c.paused,
+            auto_ingest: {
+                enabled: !!(c.auto_ingest && c.auto_ingest.enabled),
+                path: (c.auto_ingest && c.auto_ingest.path) || ''
+            },
+            files: (c.files || []).map(f => [
+                f.filename, f.version, f.size,
+                f.source_created, f.source_modified, f.ingested_at
+            ]),
+            latest: c.latest ? [c.latest.filename, c.latest.version] : null,
+            latest_devices: c.latest_devices || [],
+            log_url: c.log_url || ''
+        })));
+    }
+
     function renderSettingsPane(card, idx) {
         const auto = card.auto_ingest || {};
         const status = card.ingest_status || {};
@@ -262,11 +329,11 @@
         html += '<div class="tf-row">' +
             '<input type="text" data-ingest-path="' + idx + '" value="' +
             escapeHtml(auto.path || '') + '" placeholder="Путь к файлу прошивки (.hex/.bin/.binary)">' +
+            '<button class="button" data-ingest-pick="' + idx +
+            '" title="Выбрать файл на компьютере">Найти…</button>' +
             '<button class="button" data-ingest-save="' + idx + '">Сохранить</button></div>';
-        html += '<div class="tf-status">' +
-            escapeHtml(status.last_check ? ('last check: ' + fmtWhen(status.last_check)) : 'нет данных') +
-            (status.last_file ? ' · файл: ' + escapeHtml(status.last_file) : '') +
-            (status.error ? ' — ' + escapeHtml(status.error) : '') + '</div>';
+        html += '<div id="ingest-status-' + idx + '" class="tf-status">' +
+            escapeHtml(ingestStatusText(status)) + '</div>';
         html += '<label class="tf-field-col"><span class="tf-label">Version override</span>' +
             '<input type="text" class="tf-version-input" data-version="' + idx +
             '" placeholder="auto" maxlength="16">' +
@@ -343,7 +410,7 @@
     }
 
     function loadCards() {
-        fetch('/api/target-firmwares', {cache: 'no-store'})
+        return fetch('/api/target-firmwares', {cache: 'no-store'})
             .then(r => r.json())
             .then(data => {
                 if (!data.success) throw new Error(data.error || 'load failed');
@@ -355,6 +422,29 @@
                 document.getElementById('cards').innerHTML =
                     '<div class="tf-error" style="text-align:center;">' + escapeHtml(err.message) + '</div>';
             });
+    }
+
+    function pollCards() {
+        if (refreshInFlight || pendingIngest > 0) return;
+        refreshInFlight = true;
+        fetch('/api/target-firmwares', {cache: 'no-store'})
+            .then(r => r.json())
+            .then(data => {
+                if (!data.success) return;
+                const newCards = data.cards || [];
+                const changed = renderSignature(cardsData) !== renderSignature(newCards);
+                cardsData = newCards;
+                if (changed) {
+                    const drafts = captureDrafts();
+                    renderCards();
+                    restoreDrafts(drafts);
+                    applyViewMode(viewMode, false);
+                } else {
+                    updateIngestStatuses();
+                }
+            })
+            .catch(() => {})
+            .finally(() => { refreshInFlight = false; });
     }
 
     function cardByIndex(idx) {
@@ -475,27 +565,61 @@
         }).catch(err => setCardStatus(card, 'Error: ' + err.message, true));
     }
 
-    function saveIngest(idx) {
+    function saveIngest(idx, overridePath) {
         const card = cardByIndex(idx);
-        if (!card) return;
+        if (!card) return Promise.resolve(false);
         const pathEl = document.querySelector('[data-ingest-path="' + idx + '"]');
         const enabledEl = document.querySelector('[data-ingest-enabled="' + idx + '"]');
+        const pathValue = overridePath !== undefined
+            ? overridePath
+            : (pathEl ? pathEl.value : '');
+        if (pathEl && overridePath !== undefined) pathEl.value = overridePath;
+        pendingIngest++;
         setCardStatus(card, 'Saving auto-ingest...', false);
-        fetch('/api/target-firmwares/ingest', {
+        return fetch('/api/target-firmwares/ingest', {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
             body: JSON.stringify({
                 chip: card.chip,
                 project: card.project,
                 enabled: !!(enabledEl && enabledEl.checked),
-                path: pathEl ? pathEl.value : ''
+                path: pathValue
             })
         }).then(async r => {
             const data = await r.json().catch(() => ({}));
             if (!r.ok || !data.success) throw new Error(data.error || ('HTTP ' + r.status));
             setCardStatus(card, 'Auto-ingest saved', false);
-            loadCards();
-        }).catch(err => setCardStatus(card, 'Error: ' + err.message, true));
+            await loadCards();
+            return true;
+        }).catch(err => {
+            if (enabledEl) enabledEl.checked = !!(card.auto_ingest && card.auto_ingest.enabled);
+            setCardStatus(card, 'Error: ' + err.message, true);
+            return false;
+        }).finally(() => { pendingIngest--; });
+    }
+
+    function pickIngestFile(idx) {
+        const card = cardByIndex(idx);
+        if (!card) return;
+        const pathEl = document.querySelector('[data-ingest-path="' + idx + '"]');
+        pendingIngest++;
+        fetch('/api/target-firmwares/pick-file', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({path: pathEl ? pathEl.value : ''})
+        }).then(async r => {
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok || !data.success) {
+                if (r.ok && data.error === 'No file selected.') return null;
+                throw new Error(data.error || ('HTTP ' + r.status));
+            }
+            return data.path;
+        }).then(path => {
+            if (!path) return;
+            if (pathEl) pathEl.value = path;
+            return saveIngest(idx, path);
+        }).catch(err => setCardStatus(card, 'Error: ' + err.message, true))
+          .finally(() => { pendingIngest--; });
     }
 
     function deleteFile(idx, fileIndex) {
@@ -536,6 +660,11 @@
     }
 
     document.addEventListener('change', function(e) {
+        const ingestIdx = e.target.getAttribute('data-ingest-enabled');
+        if (ingestIdx !== null) {
+            saveIngest(ingestIdx);
+            return;
+        }
         const fileIdx = e.target.getAttribute('data-file');
         if (fileIdx !== null && e.target.files && e.target.files[0]) {
             uploadCard(fileIdx, e.target.files[0]);
@@ -570,6 +699,8 @@
         if (renameIdx !== null) { renameCard(renameIdx); return; }
         const cardDelIdx = e.target.getAttribute('data-delete-card');
         if (cardDelIdx !== null) { deleteCard(cardDelIdx); return; }
+        const pickIdx = e.target.getAttribute('data-ingest-pick');
+        if (pickIdx !== null) { pickIngestFile(pickIdx); return; }
         const saveIdx = e.target.getAttribute('data-ingest-save');
         if (saveIdx !== null) { saveIngest(saveIdx); return; }
         const delIdx = e.target.getAttribute('data-delete');
@@ -596,6 +727,7 @@
 
     loadViewMode();
     loadCards();
+    setInterval(pollCards, 2000);
     </script>
 </body>
 </html>

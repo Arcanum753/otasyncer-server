@@ -141,8 +141,14 @@ python app.py
 `mtime >= 2.0 s`, затем сравнивает MD5 с последней hosted-версией; совпадение — пропуск.
 Путь-папка или неподдерживаемое расширение дают ошибку в статусе (`not a file`,
 `unsupported file type`), отсутствующий файл — `file not found`. Сохранение настроек
-(`POST /api/target-firmwares/ingest`) валидирует путь при включении и сбрасывает
-снимок/статус карточки, будит поток немедленно (не ждёт `poll_interval_s`).
+(`POST /api/target-firmwares/ingest`) при включении требует существующий файл
+`.hex/.bin/.binary` (иначе `400 file not found`), сбрасывает статус карточки, будит
+поток немедленно (не ждёт `poll_interval_s`) и для уже устоявшегося файла
+(`mtime >= 2.0 s`) заранее заполняет снимок, чтобы файл подхватился на первом же
+проходе. Кнопка `POST /api/target-firmwares/pick-file` открывает системный диалог
+выбора файла на машине сервера и возвращает путь (использует tkinter, как
+`/browse-folder`). Страница `/target-firmwares` автосохраняет галочку
+«Отслеживать файл» и автообновляет статусы (~2 с), сохраняя несохранённые поля.
 Тесты: `tests/test_target_firmwares.py`.
 
 Известные проблемы и результаты HIL (2026-12-15):
@@ -217,6 +223,8 @@ FS-обновление с сохранением настроек: `POST /api/d
   загрузка `.hex/.bin/.binary` (`.binary` → `.bin`), версии, даты файлов, автоподхват и лог устройства
 - `POST /api/target-firmwares/report` — событие `downloaded`/`flashed` от `module_progclient`
   (обновляет `lastTargetProg` устройства)
+- `POST /api/target-firmwares/pick-file` — системный выбор файла прошивки на машине
+  сервера (возвращает `{"success": true, "path": "..."}`)
 - `POST /api/target-firmwares/pause` — пауза/возобновление карточки (`{"chip","project","paused"}`)
 - `POST /api/target-firmwares/rename` — переименовать проект карточки (`{"chip","project","new_project"}`)
 - `POST /api/target-firmwares/delete-card` — мягко переместить карточку и файлы в `deleted/`

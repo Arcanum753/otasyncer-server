@@ -201,14 +201,17 @@ def test_cleanup_preserves_target_policy(target_env):
     assert app.device_storage.get_device_by_mac(mac) is not None
 
 
-def test_auto_ingest_waits_for_stable_file(target_env):
+def test_auto_ingest_waits_for_stable_file(target_env, monkeypatch):
     import time
     app.create_target_project("ATmega328P", "MyAVRProj", "1.0.0")
     src = os.path.join(target_env, "build.hex")
     _write_hex(src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
     past = time.time() - 5
     os.utime(src, (past, past))
+    # Не даём set_target_ingest сразу заполнить снимок: проверяем именно ожидание.
+    monkeypatch.setattr(app, "TARGET_INGEST_MIN_AGE_S", 999.0)
     app.set_target_ingest("ATmega328P", "MyAVRProj", True, src)
+    monkeypatch.setattr(app, "TARGET_INGEST_MIN_AGE_S", 2.0)
 
     app.target_ingest_once()
     assert app.target_files_for_project("ATmega328P", "MyAVRProj") == []
@@ -224,6 +227,23 @@ def test_auto_ingest_waits_for_stable_file(target_env):
     # Тот же MD5 на следующем проходе не создаёт новую версию.
     app.target_ingest_once()
     assert len(app.target_files_for_project("ATmega328P", "MyAVRProj")) == 1
+
+
+def test_auto_ingest_fast_start_for_stable_file(target_env):
+    import time
+    app.create_target_project("ATmega328P", "FastStart", "1.0.0")
+    src = os.path.join(target_env, "fast.hex")
+    _write_hex(src, ":100000000102030405060708090A0B0C0D0E0F1078\n:00000001FF\n")
+    past = time.time() - 5
+    os.utime(src, (past, past))
+    app.set_target_ingest("ATmega328P", "FastStart", True, src)
+    assert ("ATmega328P", "FastStart") in app._TARGET_INGEST_SNAPSHOT
+
+    app.target_ingest_once()
+    files = app.target_files_for_project("ATmega328P", "FastStart")
+    assert len(files) == 1
+    assert files[0]["version"] == "1.0.1"
+    assert app._TARGET_INGEST_STATUS[("ATmega328P", "FastStart")]["error"] == ""
 
 
 def test_auto_ingest_watches_single_file_dates_and_changes(target_env):
@@ -283,9 +303,11 @@ def test_auto_ingest_rejects_directory_bad_ext_and_missing_file(target_env):
         app.set_target_ingest("ATmega328P", "CheckProj", True, bad)
 
     missing = os.path.join(target_env, "missing.hex")
-    app.set_target_ingest("ATmega328P", "CheckProj", True, missing)
-    app.target_ingest_once()
-    assert app._TARGET_INGEST_STATUS[("ATmega328P", "CheckProj")]["error"] == "file not found"
+    with pytest.raises(ValueError, match="file not found"):
+        app.set_target_ingest("ATmega328P", "CheckProj", True, missing)
+    assert app.find_target_project("ATmega328P", "CheckProj")["auto_ingest"] == {
+        "enabled": False, "path": ""
+    }
 
     # Старый путь-папка в карточке даёт ошибку в статусе, а не молчаливое сканирование.
     app.set_target_ingest("ATmega328P", "CheckProj", False, "")
@@ -690,6 +712,34 @@ def test_save_ingest_clears_stale_status_and_wakes_worker(target_env):
     card = next(c for c in data["cards"] if c["project"] == "IngProj")
     assert card["ingest_status"] == {}
     assert card["auto_ingest"] == {"enabled": False, "path": ""}
+
+
+def test_ingest_api_requires_existing_file_and_pick_file(target_env, monkeypatch):
+    app.create_target_project("ATmega328P", "PickProj", "1.0.0")
+    client = app.app.test_client()
+    missing = os.path.join(target_env, "missing.hex")
+    r = client.post("/api/target-firmwares/ingest", json={
+        "chip": "ATmega328P", "project": "PickProj",
+        "enabled": True, "path": missing,
+    })
+    assert r.status_code == 400
+    assert "file not found" in r.get_json()["error"]
+    assert app.find_target_project("ATmega328P", "PickProj")["auto_ingest"] == {
+        "enabled": False, "path": ""
+    }
+
+    picked = os.path.join(target_env, "picked.hex")
+    _write_hex(picked)
+    monkeypatch.setattr(app, "_browse_file_dialog", lambda initial_path="": picked)
+    r = client.post("/api/target-firmwares/pick-file", json={"path": ""})
+    assert r.status_code == 200, (r.status_code, r.data)
+    data = r.get_json()
+    assert data["success"] is True and data["path"] == picked
+
+    monkeypatch.setattr(app, "_browse_file_dialog", lambda initial_path="": None)
+    r = client.post("/api/target-firmwares/pick-file", json={"path": picked})
+    assert r.status_code == 200
+    assert r.get_json()["success"] is False
 
 
 def test_rename_updates_connected_programmer_devices_immediately(target_env, monkeypatch):
