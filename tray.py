@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Samuil Germanovich Arkanum (https://t.me/Arcanum7)
 """
 Запуск OTA Firmware Server в системном трее (Windows).
 
