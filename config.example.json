@@ -4,11 +4,7 @@
     "firmware_dirs": [
         {
             "path": "./firmware",
-            "delete_old_versions": true
-        },
-        {
-            "path": "D:\\github\\avr-fota\\proj_fwbins",
-            "delete_old_versions": true
+            "delete_old_versions": false
         }
     ],
     "manifest_path": "/manifest.json",
@@ -31,11 +27,10 @@
             "/config_*.json",
             "/secret.json",
             "/macros/*.lua",
-            "/avrisp.json"
+            "/avrisp_cfg.json"
         ],
         "exclude_patterns": [
-            "/_version_fs.json",
-            "/*_cfg.json"
+            "/_version_fs.json"
         ],
         "extra_config_files": []
     },

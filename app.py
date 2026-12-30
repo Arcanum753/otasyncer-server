@@ -40,11 +40,13 @@ from werkzeug.utils import secure_filename
 # ============================================================
 CONFIG_FILE = os.environ.get('OTASYNCER_CONFIG', 'config.json')
 DEVICES_DB_FILE = os.environ.get('OTASYNCER_DEVICES_DB', 'devices_db.json')
-DISPLAY_FORMAT_FILE = 'display_format.json'
 TEST_MODE = os.environ.get('OTASYNCER_TEST') == '1'
 
 # Каталоги целевых карточек и мягко удалённых карточек — рядом с config.json.
 BASE_DIR = os.path.dirname(os.path.abspath(CONFIG_FILE))
+# Формат отображения лежит рядом с конфигом (можно переопределить переменной окружения).
+DISPLAY_FORMAT_FILE = os.environ.get('OTASYNCER_DISPLAY_FORMAT',
+                                     os.path.join(BASE_DIR, 'display_format.json'))
 TARGET_PROJECTS_DIR = os.path.join(BASE_DIR, "target_projects")
 TARGET_DELETED_DIR = os.path.join(BASE_DIR, "deleted")
 
@@ -77,8 +79,8 @@ DEFAULT_CONFIG = {
         "max_file_bytes": 1048576,
         "keep_manual": 10,
         "restore_verify": "size",
-        "include_patterns": ["/config_*.json", "/secret.json", "/macros/*.lua", "/avrisp.json"],
-        "exclude_patterns": ["/_version_fs.json", "/*_cfg.json"],
+        "include_patterns": ["/config_*.json", "/secret.json", "/macros/*.lua", "/avrisp_cfg.json"],
+        "exclude_patterns": ["/_version_fs.json"],
         "extra_config_files": []
     },
     "fs_update": {
@@ -142,8 +144,8 @@ BACKUP_DEFAULT_UPLOAD_TIMEOUT_S = 30
 BACKUP_DEFAULT_DELAY_MS = 150
 BACKUP_DEFAULT_MAX_FILE_BYTES = 1024 * 1024
 BACKUP_DEFAULT_KEEP_MANUAL = 10
-BACKUP_DEFAULT_INCLUDE = ["/config_*.json", "/secret.json", "/macros/*.lua", "/avrisp.json"]
-BACKUP_DEFAULT_EXCLUDE = ["/_version_fs.json", "/*_cfg.json"]
+BACKUP_DEFAULT_INCLUDE = ["/config_*.json", "/secret.json", "/macros/*.lua", "/avrisp_cfg.json"]
+BACKUP_DEFAULT_EXCLUDE = ["/_version_fs.json"]
 CORE_FS_API_VERSION = 1
 
 _WINDOWS_RESERVED_NAMES = {
@@ -455,10 +457,12 @@ class DeviceStorage:
     def _load(self):
         """Загрузить устройства из файла."""
         if not os.path.exists(self._filepath):
+            # При первом запуске создаём пустую базу устройств.
             self._devices = {}
+            self._save()
             return
         try:
-            with open(self._filepath, 'r') as f:
+            with open(self._filepath, 'r', encoding='utf-8') as f:
                 data = json.load(f)
             devices_list = data.get("devices", [])
             for d in devices_list:
@@ -477,8 +481,11 @@ class DeviceStorage:
     def _save(self):
         """Сохранить устройства в файл."""
         try:
+            directory = os.path.dirname(os.path.abspath(self._filepath))
+            if directory:
+                os.makedirs(directory, exist_ok=True)
             devices_list = [dev.to_dict() for dev in self._devices.values()]
-            with open(self._filepath, 'w') as f:
+            with open(self._filepath, 'w', encoding='utf-8') as f:
                 json.dump({"devices": devices_list}, f, indent=4)
         except Exception as e:
             print(f"Error saving devices DB: {e}")
@@ -1176,11 +1183,32 @@ def _migrate_legacy_target_projects(value) -> None:
 # ============================================================
 # Загрузка/сохранение конфигурации
 # ============================================================
+def _bootstrap_runtime_json(path: str, example_name: str, default_data, label: str):
+    """Создать runtime JSON из example-шаблона (или defaults), если файла ещё нет."""
+    if os.path.exists(path):
+        return
+    try:
+        directory = os.path.dirname(os.path.abspath(path))
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        example_path = os.path.join(directory, example_name)
+        if os.path.exists(example_path):
+            shutil.copyfile(example_path, path)
+            print(f"{label}: создан из {example_name} -> {path}")
+        else:
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(default_data, f, indent=4, ensure_ascii=False)
+            print(f"{label}: создан файл по умолчанию -> {path}")
+    except Exception as e:
+        print(f"{label}: не удалось создать {path}: {e}")
+
+
 def load_config():
     """Загрузить конфигурацию из файла."""
+    _bootstrap_runtime_json(CONFIG_FILE, "config.example.json", DEFAULT_CONFIG, "Config")
     if os.path.exists(CONFIG_FILE):
         try:
-            with open(CONFIG_FILE, 'r') as f:
+            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
                 cfg = json.load(f)
             merged = copy.deepcopy(DEFAULT_CONFIG)
             merged.update(cfg)
@@ -1198,6 +1226,20 @@ def load_config():
                 merged["firmware_dirs"] = [merged["firmware_dirs"]]
             merged["firmware_dirs"] = normalize_firmware_dirs(merged["firmware_dirs"])
             merged["target_ingest"] = normalize_target_ingest(merged.get("target_ingest", {}))
+            # Миграция старых шаблонов бэкапа: avrisp.json -> avrisp_cfg.json.
+            backup_cfg = merged.get("backup")
+            if isinstance(backup_cfg, dict):
+                include = backup_cfg.get("include_patterns")
+                if isinstance(include, list):
+                    backup_cfg["include_patterns"] = [
+                        "/avrisp_cfg.json" if str(p).lower() == "/avrisp.json" else p
+                        for p in include
+                    ]
+                exclude = backup_cfg.get("exclude_patterns")
+                if isinstance(exclude, list):
+                    backup_cfg["exclude_patterns"] = [
+                        p for p in exclude if str(p).lower() != "/*_cfg.json"
+                    ]
             # Однократный перенос старого списка карточек в отдельные JSON-файлы.
             legacy_projects = merged.get("target_projects")
             if legacy_projects is not None:
@@ -1238,8 +1280,8 @@ def save_config(cfg):
         "logging": cfg.get("logging", DEFAULT_CONFIG["logging"])
     }
     try:
-        with open(CONFIG_FILE, 'w') as f:
-            json.dump(to_save, f, indent=4)
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            json.dump(to_save, f, indent=4, ensure_ascii=False)
         return True
     except Exception as e:
         print(f"Error saving config: {e}")
@@ -1248,10 +1290,12 @@ def save_config(cfg):
 
 def load_display_format():
     """Загрузить настройки отображения колонок."""
+    _bootstrap_runtime_json(DISPLAY_FORMAT_FILE, "display_format.example.json",
+                            DEFAULT_DISPLAY_FORMAT, "Display format")
     fmt = None
     if os.path.exists(DISPLAY_FORMAT_FILE):
         try:
-            with open(DISPLAY_FORMAT_FILE, 'r') as f:
+            with open(DISPLAY_FORMAT_FILE, 'r', encoding='utf-8') as f:
                 fmt = json.load(f)
         except Exception as e:
             print(f"Error loading display format: {e}")
@@ -1273,8 +1317,8 @@ def load_display_format():
 def save_display_format(fmt):
     """Сохранить настройки отображения колонок."""
     try:
-        with open(DISPLAY_FORMAT_FILE, 'w') as f:
-            json.dump(fmt, f, indent=4)
+        with open(DISPLAY_FORMAT_FILE, 'w', encoding='utf-8') as f:
+            json.dump(fmt, f, indent=4, ensure_ascii=False)
         return True
     except Exception as e:
         print(f"Error saving display format: {e}")
@@ -2582,36 +2626,35 @@ class UdpListener:
         Отправить broadcast по всем сетевым интерфейсам.
         Аналог udpTxSuperBroadcast() из udp.cs.
         Перебирает все сетевые интерфейсы с IPv4 и отправляет broadcast.
+        Использует чистый Python пакет ifaddr (без нативной сборки).
         """
-        import netifaces
-
         sent_count = 0
         try:
-            interfaces = netifaces.interfaces()
+            import ifaddr
+            adapters = ifaddr.get_adapters()
         except Exception as e:
-            print(f"Super broadcast: netifaces error: {e}, fallback to simple broadcast")
+            print(f"Super broadcast: ifaddr error: {e}, fallback to simple broadcast")
             self.udp_tx_simple_broadcast(message, port)
-            return
+            return 1
 
         data = message.encode('utf-8')
 
-        for iface in interfaces:
+        for adapter in adapters:
             try:
-                addrs = netifaces.ifaddresses(iface)
-                if netifaces.AF_INET not in addrs:
-                    continue
-                for addr_info in addrs[netifaces.AF_INET]:
-                    ip = addr_info.get('addr', '')
-                    broadcast = addr_info.get('broadcast', '')
+                for ip_info in adapter.ips:
+                    # Обрабатываем только IPv4
+                    if not getattr(ip_info, 'is_IPv4', False):
+                        continue
+                    ip = ip_info.ip
+                    prefix = ip_info.network_prefix
 
                     # Пропускаем loopback
-                    if ip == '127.0.0.1' or ip.startswith('127.'):
-                        continue
-
-                    if not broadcast:
+                    if not ip or ip.startswith('127.'):
                         continue
 
                     try:
+                        iface = ipaddress.IPv4Interface(f"{ip}/{prefix}")
+                        broadcast = str(iface.network.broadcast_address)
                         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                         sock.setsockopt(socket.SOL_SOCKET, socket.SO_DONTROUTE, 1)
@@ -2619,9 +2662,9 @@ class UdpListener:
                         sock.sendto(data, (broadcast, port))
                         sock.close()
                         sent_count += 1
-                    except:
+                    except Exception:
                         continue
-            except:
+            except Exception:
                 continue
 
         # Если ни один интерфейс не отправил (нет broadcast-адресов) — пробуем глобальный broadcast

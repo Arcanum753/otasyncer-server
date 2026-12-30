@@ -30,19 +30,31 @@
 
 ## Требования
 
+- **Windows 10** — единственная поддерживаемая на данный момент ОС.
 - Python 3 (рекомендуется 3.10+).
-- Windows для запуска в системном трее (`tray.py`) и диалогов выбора папки/файла
-  (`tkinter`); основной сервер (`app.py`) платформенно-независим.
+- Для Linux и других ОС сервер **не предназначен**: требуется доработка и
+  отдельное тестирование (системный трей, диалоги выбора папки/файла и
+  сетевые интерфейсы).
 
-Зависимости перечислены в `requirements.txt`:
+Основные зависимости перечислены в `requirements.txt`:
 
 ```
 Flask==3.1.2
 Werkzeug==3.1.3
-netifaces==0.11.0
+ifaddr>=0.2.0
+requests>=2.31.0
+```
+
+`ifaddr` — чистый Python (без компилятора) для определения broadcast-адресов
+сетевых интерфейсов. При его отсутствии сервер не падает, а использует простой
+broadcast `255.255.255.255`.
+
+Для системного трея Windows (`tray.py`) дополнительно установите
+`requirements-tray.txt`:
+
+```
 pystray==0.19.5
 Pillow==12.3.0
-requests>=2.31.0
 ```
 
 Для тестов: `requirements-dev.txt` (`pytest`, `requests`).
@@ -51,6 +63,8 @@ requests>=2.31.0
 
 ```bash
 python -m pip install -r requirements.txt
+# опционально, для запуска в системном трее Windows:
+python -m pip install -r requirements-tray.txt
 ```
 
 ## Запуск
@@ -86,7 +100,7 @@ pythonw tray.py
 1. Установить зависимости и запустить `python app.py`.
 2. Открыть `http://127.0.0.1:8080/`.
 3. Проверить каталоги прошивок на главной странице (`Firmware Directories`):
-   обычно это `./firmware` и `D:\github\avr-fota\proj_fwbins` (папка, куда
+   обычно это `./firmware` и `<путь_к_EspModular-Core>\proj_fwbins` (папка, куда
    PlatformIO складывает собранные `.bin`).
 4. Включить устройство с прошивкой `EspModular-Core`. Оно появится на странице `/devices` после
    приёма UDP-пакета (или после нажатия `Probe Devices`).
@@ -176,7 +190,7 @@ pythonw tray.py
 - Пауза карточки: раздача и автоподхват замораживаются, ручная загрузка и удаление
   остаются доступны.
 - Переименование проекта: переименовывает файлы, карточку, лог и (для онлайн-устройств
-  `*progclient` с той же парой) обновляет имя проекта на самом устройстве.
+  `module_progclient` с той же парой) обновляет имя проекта на самом устройстве.
 - Мягкое удаление карточки: файлы и JSON перемещаются в
   `deleted/<chip>-<project>__<YYYYMMDD_HHMMSS>/`.
 - Просмотр лога событий устройства (`downloaded`, `flashed`, ошибки).
@@ -186,14 +200,14 @@ pythonw tray.py
 
 ### Бэкапы (`/backups`)
 
-Бэкап — снимок пользовательских настроек устройства, без картинок, HTML/JS/CSS,
-`_version_fs.json` и `*_cfg.json`. По умолчанию включаются:
+Бэкап — снимок пользовательских настроек устройства, без картинок, HTML/JS/CSS
+и `_version_fs.json`. По умолчанию включаются:
 
 - `config_*.json`;
 - `secret.json` (только устройства ESP8266; на ESP32 авторизация/Wi-Fi слот 0
   хранятся в защищённом разделе `sysid` и в снимок не попадают);
 - `macros/*.lua`;
-- `avrisp.json`.
+- `avrisp_cfg.json` (база чипов AVR для ISP-программатора).
 
 Раскладка:
 
@@ -243,9 +257,22 @@ backups/<devicename>_<serial>__<mac6>/<YYYYMMDD_HHMMSS>_<kind>/
 
 ## Конфигурация
 
-Все настройки и данные лежат рядом с `app.py` в JSON-файлах.
+Все настройки и данные лежат рядом с `app.py` в JSON-файлах. Пользовательские
+runtime-файлы (`config.json`, `display_format.json`, `devices_db.json`) в
+репозиторий не входят и перечислены в `.gitignore`.
 
-### config.json
+При первом запуске сервер сам создаёт недостающие файлы:
+
+- `config.json` — копируется из `config.example.json` (или создаётся по
+  встроенным значениям по умолчанию);
+- `display_format.json` — копируется из `display_format.example.json`;
+- `devices_db.json` — создаётся пустым (`{"devices": []}`).
+
+Путь к конфигу можно переопределить переменной окружения `OTASYNCER_CONFIG`,
+к базе устройств — `OTASYNCER_DEVICES_DB`, к формату отображения —
+`OTASYNCER_DISPLAY_FORMAT`.
+
+### config.json (шаблон — config.example.json)
 
 | Ключ | Назначение |
 |---|---|
@@ -265,8 +292,11 @@ backups/<devicename>_<serial>__<mac6>/<YYYYMMDD_HHMMSS>_<kind>/
 
 | Файл | Назначение |
 |---|---|
-| `devices_db.json` | База устройств и их политик обновлений (пересоздаётся автоматически) |
-| `display_format.json` | Набор и порядок колонок таблицы `/devices` |
+| `config.example.json` | Шаблон `config.json` (безопасные дефолты, в репозитории) |
+| `display_format.example.json` | Шаблон `display_format.json` (в репозитории) |
+| `config.json` | Runtime-настройки сервера (в `.gitignore`, создаётся при первом запуске) |
+| `devices_db.json` | База устройств и их политик обновлений (в `.gitignore`, создаётся при первом запуске) |
+| `display_format.json` | Набор и порядок колонок таблицы `/devices` (в `.gitignore`) |
 | `target_projects/*.json` | Карточки и логи целевых прошивок (в `.gitignore`) |
 | `firmware/` | Каталог прошивок по умолчанию (в `.gitignore`) |
 | `backups/`, `deleted/`, `log/` | Служебные каталоги (в `.gitignore`) |

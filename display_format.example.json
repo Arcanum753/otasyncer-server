@@ -3,92 +3,116 @@
         {
             "field": "status",
             "label": "Status",
+            "width": 60,
             "visible": true
         },
         {
             "field": "deviceName",
             "label": "Device Name",
+            "width": 150,
             "visible": true
         },
         {
             "field": "ip",
             "label": "IP Address",
+            "width": 130,
             "visible": true
         },
         {
             "field": "mac",
             "label": "MAC Address",
+            "width": 150,
             "visible": true
         },
         {
             "field": "target",
             "label": "Platform",
+            "width": 100,
             "visible": true
         },
         {
             "field": "espVer",
             "label": "FW Version",
+            "width": 80,
             "visible": true
         },
         {
             "field": "uptime",
             "label": "Uptime",
+            "width": 120,
             "visible": true
         },
         {
             "field": "rstreason",
             "label": "Reset Reason",
+            "width": 130,
             "visible": true
         },
         {
             "field": "lastSeen",
             "label": "Last Seen",
+            "width": 160,
+            "visible": true
+        },
+        {
+            "field": "lastTargetProg",
+            "label": "Target Prog",
+            "width": 180,
             "visible": true
         },
         {
             "field": "deviceSerial",
             "label": "Serial",
-            "visible": true
+            "width": 100,
+            "visible": false
         },
         {
             "field": "buildtime",
             "label": "Build Time",
-            "visible": true
+            "width": 140,
+            "visible": false
         },
         {
             "field": "gitbranch",
             "label": "Git Branch",
-            "visible": true
+            "width": 100,
+            "visible": false
         },
         {
             "field": "gitcommit",
             "label": "Git Commit",
-            "visible": true
+            "width": 100,
+            "visible": false
         },
         {
             "field": "webVer",
             "label": "Web Version",
-            "visible": true
+            "width": 80,
+            "visible": false
         },
         {
             "field": "udpPortTx",
             "label": "UDP TX Port",
-            "visible": true
+            "width": 80,
+            "visible": false
         },
         {
             "field": "udpPortRx",
             "label": "UDP RX Port",
-            "visible": true
+            "width": 80,
+            "visible": false
         },
         {
             "field": "udpTimeOut",
             "label": "UDP Timeout",
-            "visible": true
+            "width": 80,
+            "visible": false
         },
         {
             "field": "keyword",
             "label": "Keyword",
-            "visible": true
+            "width": 120,
+            "visible": false
         }
     ]
 }

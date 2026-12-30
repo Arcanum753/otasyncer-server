@@ -7,3 +7,7 @@
 /.kilo/
 /tray_error.log
 __pycache__/
+# Runtime-файлы (создаются из *.example.json при первом запуске)
+/config.json
+/display_format.json
+/devices_db.json
